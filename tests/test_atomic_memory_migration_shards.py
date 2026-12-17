@@ -162,18 +162,18 @@ def test_nonpositive_test_timeout_is_rejected_before_collection(tmp_path: Path, 
     assert not output.exists()
 
 
-@pytest.mark.parametrize("seconds,complete", [(5, False), (15, True)])
+@pytest.mark.parametrize("seconds,complete", [(2, False), (8, True)])
 def test_test_timeout_includes_cleanup_but_not_collection(tmp_path: Path, seconds: int, complete: bool) -> None:
     write_suite(tmp_path, 1)
     (tmp_path / "conftest.py").write_text(
         "import time\n"
         "import pytest\n"
         "def pytest_collection_modifyitems(config, items):\n"
-        "    if config.option.collectonly: time.sleep(6)\n"
+        "    if config.option.collectonly: time.sleep(2.5)\n"
         "@pytest.fixture(autouse=True)\n"
         "def cleanup():\n"
         "    yield\n"
-        "    time.sleep(8)\n",
+        "    time.sleep(3.5)\n",
         encoding="utf-8",
     )
     output = tmp_path / "deadline"

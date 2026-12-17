@@ -28,6 +28,7 @@ from sqlalchemy import create_engine
 from typer.testing import CliRunner
 
 import powercontext.service.cli as service_cli
+import powercontext.service.controller as service_controller
 from powercontext.builtin.persistence.migrations.deployment import deployment_runner, server_bundle
 from powercontext.builtin.persistence.migrations.models import MigrationError
 from powercontext.cli.app import create_cli
@@ -533,7 +534,13 @@ def test_start_rejects_an_external_listener_after_the_managed_launcher_exits(
         adapter.loaded_definition = adapter.definition
 
     monkeypatch.setattr(adapter, "start", start)
-    controller = ServiceController(adapter, probe=probe, readiness_probe=probe)
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(service_controller.time, "monotonic", lambda: clock[0])
+    controller = ServiceController(adapter, probe=probe, readiness_probe=probe, sleep=advance)
     monkeypatch.setattr(service_cli, "_controller", lambda: controller)
 
     result = CliRunner().invoke(service_cli.app, ["start"])
