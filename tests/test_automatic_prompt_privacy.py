@@ -28,10 +28,12 @@ from threading import Thread
 
 import pytest
 
+from powercontext_integration_lifecycle.prompt_privacy import scrub_secrets
 from tests.inprocess_adapter_turns import ADAPTERS, run_turn
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = json.loads((ROOT / "tests/fixtures/automatic_prompt_privacy.json").read_text(encoding="utf-8"))["cases"]
+CASES_BY_ID = {str(case["id"]): case for case in CASES}
 # Every synthetic credential value in the fixture contains one of these markers.
 VALUE_MARKERS = ("synthetic-value-2084", "synthetic_value_2084", "SyntheticValue2084")
 HOOKS = {
@@ -40,7 +42,42 @@ HOOKS = {
     "codex": "codex/plugins/powercontext/hooks/recall.py",
     "workbuddy": "workbuddy/plugins/powercontext/hooks/workbuddy_powercontext_hook.py",
 }
-DISABLED_CASES = [case for case in CASES if case["id"].endswith("-header") or "private-key" in case["id"]]
+# All Python hooks and in-process adapters ship generated copies of the shared scrubber
+# (verified by `make integration-lifecycle-check`). Exercise the full fixture matrix
+# directly in-process and run representative end-to-end cases per host/adapter.
+REPRESENTATIVE_CASE_IDS = (
+    "ordinary",
+    "assignment",
+    "authorization-header",
+    "private-key",
+    "known-server-token",
+)
+HOOK_CASES = [
+    *((CASES_BY_ID[case_id], True) for case_id in REPRESENTATIVE_CASE_IDS),
+    (CASES_BY_ID["authorization-header"], False),
+    (CASES_BY_ID["private-key"], False),
+]
+HOOK_CASE_IDS = [
+    *REPRESENTATIVE_CASE_IDS,
+    "authorization-header-capture-disabled",
+    "private-key-capture-disabled",
+]
+ADAPTER_CASES = [CASES_BY_ID[case_id] for case_id in REPRESENTATIVE_CASE_IDS]
+REPLY_CASES = [case for case in ADAPTER_CASES if case["sensitive"]]
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
+def test_shared_prompt_privacy_scrubber_matches_all_fixture_cases(case: dict[str, object]) -> None:
+    prompt = str(case["prompt"])
+    authorization = str(case["authorization"]) if "authorization" in case else None
+    scrubbed = scrub_secrets(prompt, authorization)
+    if case["sensitive"]:
+        assert scrubbed != prompt
+        assert "[REDACTED]" in scrubbed
+        for marker in VALUE_MARKERS:
+            assert marker not in scrubbed
+    else:
+        assert scrubbed == prompt
 
 
 def _prepare_privacy_hook_invocation(
@@ -104,11 +141,7 @@ def _assert_privacy_outcome(
 
 
 @pytest.mark.parametrize("host", HOOKS)
-@pytest.mark.parametrize(
-    ("case", "capture_enabled"),
-    [(case, True) for case in CASES] + [(case, False) for case in DISABLED_CASES],
-    ids=[case["id"] for case in CASES] + [f"{case['id']}-capture-disabled" for case in DISABLED_CASES],
-)
+@pytest.mark.parametrize(("case", "capture_enabled"), HOOK_CASES, ids=HOOK_CASE_IDS)
 def test_automatic_hook_skips_credentials_without_disabling_preparation(tmp_path, host, case, capture_enabled):
     requests: list[tuple[str, dict[str, object]]] = []
 
@@ -201,7 +234,7 @@ def test_automatic_hook_skips_credentials_without_disabling_preparation(tmp_path
     _assert_privacy_outcome(host, case, requests, completed)
 
 
-@pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
+@pytest.mark.parametrize("case", ADAPTER_CASES, ids=[case["id"] for case in ADAPTER_CASES])
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_inprocess_adapter_skips_credentials_without_disabling_recall(
     adapter: str,
@@ -234,7 +267,7 @@ def test_inprocess_adapter_skips_credentials_without_disabling_recall(
             assert any(prompt in content or json.dumps(prompt)[1:-1] in content for content in turn.captures)
 
 
-@pytest.mark.parametrize("case", [case for case in CASES if case["sensitive"]], ids=lambda case: case["id"])
+@pytest.mark.parametrize("case", REPLY_CASES, ids=lambda case: case["id"])
 @pytest.mark.parametrize("adapter", ["hermes", "langchain"])
 def test_inprocess_turn_capture_skips_a_credential_only_in_the_assistant_reply(
     adapter: str,
