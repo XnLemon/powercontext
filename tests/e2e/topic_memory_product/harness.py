@@ -1838,6 +1838,9 @@ def _real_embedding_config(
     )
 
 
+parse_embedding_config = _real_embedding_config
+
+
 def _oceanbase_layer_config(
     environment: Mapping[str, str],
 ) -> tuple[_OceanBaseLayerConfig | None, dict[str, object] | None]:
