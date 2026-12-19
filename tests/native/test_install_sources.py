@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import http.server
 import io
@@ -41,6 +42,7 @@ UV = os.environ.get("POWERCONTEXT_INSTALL_UV") or shutil.which("uv")
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not UV, reason="requires Linux and real uv")
 
 
+@functools.lru_cache(maxsize=None)
 def build_wheel(version: str) -> bytes:
     data = io.BytesIO()
     metadata = f"powercontext-{version}.dist-info"
@@ -63,11 +65,12 @@ def build_wheel(version: str) -> bytes:
     return data.getvalue()
 
 
-@pytest.fixture
-def tls_certificate(tmp_path):
+@pytest.fixture(scope="module")
+def tls_certificate(tmp_path_factory: pytest.TempPathFactory):
     openssl = shutil.which("openssl")
     if not openssl:
         pytest.skip("HTTPS download acceptance requires openssl")
+    tmp_path = tmp_path_factory.mktemp("install-sources-tls")
     cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
     config = tmp_path / "openssl.cnf"
     config.write_text(
@@ -449,15 +452,32 @@ def test_unsupported_gateway_request_changes_nothing(installation, tmp_path, arg
     assert not index.requests
 
 
-def bootstrap_utilities(tmp_path, downloader):
-    if not shutil.which(downloader):
+def bootstrap_utilities(tmp_path, downloader, *, fast_connect_timeout: bool = False):
+    tool_path = shutil.which(downloader)
+    if not tool_path:
         pytest.skip(f"download acceptance requires {downloader}")
     utilities = tmp_path / "utilities"
     utilities.mkdir()
     for name in (downloader, "uname", "mktemp", "rm", "dirname", "cat", "sh", "readlink"):
         tool = shutil.which(name)
         assert tool
-        (utilities / name).symlink_to(tool)
+        if name == "curl" and fast_connect_timeout:
+            # Verify install.sh passes bounded connect-timeout/retry flags, then tighten the
+            # real curl connect timeout so stalled TLS handshake recovery runs in ~1s instead of 15s.
+            wrapper = utilities / name
+            wrapper.write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                "args = sys.argv[1:]\n"
+                "assert '--connect-timeout' in args and '--retry' in args, args\n"
+                "idx = args.index('--connect-timeout')\n"
+                "assert int(args[idx + 1]) >= 1, args\n"
+                "args[idx + 1] = '1'\n"
+                f"os.execv({tool!r}, [{tool!r}, *args])\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+        else:
+            (utilities / name).symlink_to(tool)
     return utilities
 
 
@@ -471,7 +491,7 @@ def bootstrap_download(
     stall_first_tls=False,
     tls_disconnects=0,
 ):
-    utilities = bootstrap_utilities(tmp_path, downloader)
+    utilities = bootstrap_utilities(tmp_path, downloader, fast_connect_timeout=stall_first_tls)
     assert BASH
     requests = []
     responses = iter(statuses)

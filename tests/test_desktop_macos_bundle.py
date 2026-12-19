@@ -90,12 +90,31 @@ def test_macos_packaging_recovery(tmp_path: Path, case: str) -> None:
         executable = tools / name
         executable.write_text(f"#!{sys.executable}\n" + FAKE_TOOL, encoding="utf-8")
         executable.chmod(0o700)
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    sleeps_log = tmp_path / "sleeps.jsonl"
+    (site_dir / "sitecustomize.py").write_text(
+        "import json, os, time\n"
+        "from pathlib import Path\n"
+        "_real_sleep = time.sleep\n"
+        "def _fast_sleep(seconds):\n"
+        "    if seconds >= 1:\n"
+        "        with Path(os.environ['TEST_SLEEPS_LOG']).open('a', encoding='utf-8') as out:\n"
+        "            out.write(json.dumps(seconds) + '\\n')\n"
+        "        return\n"
+        "    _real_sleep(seconds)\n"
+        "time.sleep = _fast_sleep\n",
+        encoding="utf-8",
+    )
+    pythonpath = os.environ.get("PYTHONPATH")
     result = subprocess.run(
         [sys.executable, str(scripts / "build_macos.py")],
         cwd=desktop,
         env={
             **os.environ,
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+            "PYTHONPATH": str(site_dir) + (os.pathsep + pythonpath if pythonpath else ""),
+            "TEST_SLEEPS_LOG": str(sleeps_log),
             "DMG_TEST_CASE": case,
             "GITHUB_OUTPUT": str(tmp_path / "step-output"),
         },
@@ -104,6 +123,7 @@ def test_macos_packaging_recovery(tmp_path: Path, case: str) -> None:
         timeout=30,
         check=False,
     )
+    sleeps = [json.loads(line) for line in sleeps_log.read_text().splitlines()] if sleeps_log.exists() else []
     calls = [json.loads(line) for line in (desktop / "calls.jsonl").read_text().splitlines()]
     packages = [call[2] for call in calls if call[0] == "pnpm"]
     detach = [call for call in calls if call[0:2] == ["hdiutil", "detach"]]
@@ -111,6 +131,7 @@ def test_macos_packaging_recovery(tmp_path: Path, case: str) -> None:
     if case in {"recover", "create", "detach-busy"}:
         assert result.returncode == 0, result.stderr
         assert packages == ["build", "bundle"]
+        assert sleeps == [5]
         assert detach == ([] if case == "create" else [["hdiutil", "detach", "-force", "/dev/disk2"]])
         assert "Resource busy" in log and "Finished DMG packaging" in log
         assert (tmp_path / "step-output").read_text() == "retried=true\n"
@@ -123,18 +144,48 @@ def test_macos_packaging_recovery(tmp_path: Path, case: str) -> None:
     elif case == "compiler":
         assert result.returncode == 23
         assert packages == ["build"]
+        assert sleeps == []
         assert detach == []
         assert "could not compile" in log
     elif case == "persistent":
         assert result.returncode != 0
         assert packages == ["build", "bundle", "bundle"]
+        assert sleeps == [5, 10]
         assert len(detach) == 2
         assert log.count("Resource busy") == 3
     else:
         assert result.returncode != 0
         assert packages == ["build"]
+        assert sleeps == []
         assert detach == []
         assert (desktop / "outside/rw.123.Preview.dmg").exists()
+
+
+@pytest.fixture(scope="module")
+def _macos_test_executables(tmp_path_factory: pytest.TempPathFactory) -> dict[tuple[str, str], Path]:
+    if sys.platform != "darwin":
+        return {}
+    work = tmp_path_factory.mktemp("macos-macho")
+    source = work / "main.c"
+    source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    specs = (
+        ("arm64", "13.3"),
+        ("x86_64", "13.3"),
+        ("x86_64", "13.2"),
+        ("arm64", "12.6"),
+        ("arm64", "14.0"),
+        ("x86_64", "10.13"),
+    )
+    compiled: dict[tuple[str, str], Path] = {}
+    for arch, minimum in specs:
+        output = work / f"{arch}-{minimum}"
+        subprocess.run(
+            ["/usr/bin/xcrun", "clang", "-arch", arch, f"-mmacosx-version-min={minimum}", source, "-o", output],
+            check=True,
+            timeout=30,
+        )
+        compiled[(arch, minimum)] = output
+    return compiled
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires native clang, lipo, and vtool")
@@ -150,7 +201,10 @@ def test_macos_packaging_recovery(tmp_path: Path, case: str) -> None:
     ],
 )
 def test_macos_release_bundle_deployment_target(
-    tmp_path: Path, bad_metadata: str | None, expected_error: str | None
+    tmp_path: Path,
+    _macos_test_executables: dict[tuple[str, str], Path],
+    bad_metadata: str | None,
+    expected_error: str | None,
 ) -> None:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -170,20 +224,9 @@ def test_macos_release_bundle_deployment_target(
             "LSMinimumSystemVersion": "14.0" if bad_metadata == "plist" else "13.3",
         })
     )
-    source = tmp_path / "main.c"
-    source.write_text("int main(void) { return 0; }\n")
 
-    def compile_executable(arch: str, minimum: str, output: Path) -> None:
-        subprocess.run(
-            ["/usr/bin/xcrun", "clang", "-arch", arch, f"-mmacosx-version-min={minimum}", source, "-o", output],
-            check=True,
-            timeout=30,
-        )
-
-    arm = tmp_path / "arm"
-    intel = tmp_path / "intel"
-    compile_executable("arm64", "13.3", arm)
-    compile_executable("x86_64", "13.2" if bad_metadata == "intel" else "13.3", intel)
+    arm = _macos_test_executables[("arm64", "13.3")]
+    intel = _macos_test_executables[("x86_64", "13.2" if bad_metadata == "intel" else "13.3")]
     if bad_metadata in {"missing-intel", "non-macos"}:
         stripped = tmp_path / "intel-without-build-version"
         subprocess.run(
@@ -203,8 +246,11 @@ def test_macos_release_bundle_deployment_target(
     subprocess.run(["/usr/bin/xcrun", "lipo", "-create", arm, intel, "-output", macos / "Desktop Test"], check=True)
     helpers = contents / "Resources" / "runtime"
     helpers.mkdir(parents=True)
-    compile_executable("arm64", "14.0" if bad_metadata == "helper" else "12.6", helpers / "Bundle Helper")
-    compile_executable("x86_64", "10.13", helpers / "Legacy Helper")
+    shutil.copy2(
+        _macos_test_executables[("arm64", "14.0" if bad_metadata == "helper" else "12.6")],
+        helpers / "Bundle Helper",
+    )
+    shutil.copy2(_macos_test_executables[("x86_64", "10.13")], helpers / "Legacy Helper")
     script = helpers / "shell-script"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
