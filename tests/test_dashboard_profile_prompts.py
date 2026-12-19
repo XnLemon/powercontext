@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
@@ -43,8 +44,16 @@ from powercontext.server.dashboard.errors import ReadError
 from powercontext.server.dashboard.preferences import CATALOGS
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import DashboardConfig, McpConfig, ServerSettings
-from tests.test_dashboard import create_scope
-from tests.test_dashboard import dashboard as dashboard
+from tests.test_dashboard import (
+    _shared_dashboard_client as _shared_dashboard_client,
+)
+from tests.test_dashboard import (
+    create_scope,
+    seed_dashboard_db,
+)
+from tests.test_dashboard import (
+    shared_dashboard as shared_dashboard,
+)
 from tests.test_dashboard_scope_selection import _grant, _revoke
 
 OTHER_DASHBOARD_PROMPT_KEYS = (
@@ -157,6 +166,23 @@ def _prompt_card(html: str, prompt_key: str) -> str:
 
 def _links_for_path(html: str, path: str) -> list[str]:
     return [unescape(url) for url in re.findall(r'href="([^"]+)"', html) if urlsplit(unescape(url)).path == path]
+
+
+@pytest.fixture
+def dashboard(shared_dashboard: TestClient) -> Iterator[TestClient]:
+    """Reuse the shared module-scoped dashboard and restore prompt registry state."""
+    app = cast(FastAPI, shared_dashboard.app)
+    runtime = app.state.application
+    writer = runtime._records()._family_writers.get("prompt")
+    original_writer_registry = writer._registry if writer is not None else None
+    original_service_registry = runtime._prompt_service.registry if runtime._prompt_service is not None else None
+    try:
+        yield shared_dashboard
+    finally:
+        if writer is not None:
+            writer._registry = original_writer_registry
+        if runtime._prompt_service is not None:
+            runtime._prompt_service.registry = original_service_registry
 
 
 def _set_prompt_registry(
@@ -1006,8 +1032,9 @@ def test_disabled_capability_is_readable_rejects_custom_preserving_draft_and_all
 
 
 def test_enforced_permissions_require_current_scope_admin_even_for_prompt_owner(
-    dashboard: TestClient, monkeypatch: pytest.MonkeyPatch
+    isolated_dashboard: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    dashboard = isolated_dashboard
     _set_prompt_registry(dashboard, supported=frozenset({"profile.generate"}))
     scope = create_scope(dashboard, "Enforced prompt admin")["scope_id"]
     authentication = cast(FastAPI, dashboard.app).state.authentication_provider
@@ -1154,9 +1181,10 @@ def test_enforced_permissions_require_current_scope_admin_even_for_prompt_owner(
 
 
 def test_disabled_access_mode_allows_profile_prompt_editing(tmp_path: Path) -> None:
+    db_path = seed_dashboard_db(tmp_path / "open-prompts.db")
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/open-prompts.db"),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
             dashboard=DashboardConfig(enabled=True),
             mcp=McpConfig(enabled=False),
         ),

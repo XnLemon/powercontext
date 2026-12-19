@@ -42,8 +42,10 @@ from powercontext.server.settings import (
     McpConfig,
     ServerSettings,
 )
-from tests.test_dashboard import commit_handoff, create_scope
+from tests.test_dashboard import _shared_dashboard_client as _shared_dashboard_client
+from tests.test_dashboard import commit_handoff, create_scope, seed_dashboard_db
 from tests.test_dashboard import dashboard as dashboard
+from tests.test_dashboard import shared_dashboard as shared_dashboard
 
 
 def _links(html: str, path: str) -> list[str]:
@@ -56,7 +58,8 @@ def _profile(client: TestClient, scope: str, body: str) -> dict[str, Any]:
     return response.json()
 
 
-def test_profile_history_is_exact_and_returns_to_its_page(dashboard):
+def test_profile_history_is_exact_and_returns_to_its_page(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Profile history")["scope_id"]
     _profile(dashboard, scope, "# First profile\n\nOriginal preference.")
     path = f"/v1/scopes/{scope}/artifacts/profile/profile"
@@ -96,7 +99,8 @@ def test_profile_history_is_exact_and_returns_to_its_page(dashboard):
     assert dashboard.get(path).json()["revision"] == 8
 
 
-def test_profile_safe_markdown_and_scope_isolation(dashboard):
+def test_profile_safe_markdown_and_scope_isolation(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Safe profile")["scope_id"]
     other = create_scope(dashboard, "Empty profile")["scope_id"]
     _profile(
@@ -121,7 +125,8 @@ def test_profile_safe_markdown_and_scope_isolation(dashboard):
     assert "Chinese 中文" in combined.text
 
 
-def test_profile_page_rolls_back_to_a_new_revision(dashboard):
+def test_profile_page_rolls_back_to_a_new_revision(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Profile rollback")["scope_id"]
     original = "# First profile\n\nOriginal preference."
     _profile(dashboard, scope, original)
@@ -178,7 +183,7 @@ def test_profile_page_rolls_back_to_a_new_revision(dashboard):
 def test_rollback_is_offered_when_access_control_is_disabled(tmp_path: Path) -> None:
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/open.db"),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{seed_dashboard_db(tmp_path / 'open.db')}"),
             dashboard=DashboardConfig(enabled=True),
             mcp=McpConfig(enabled=False),
         ),
@@ -265,7 +270,8 @@ def test_existing_database_without_revision_metadata_columns_keeps_working(tmp_p
         assert changed.json()["created_at"] is not None
 
 
-def test_profile_compare_accepts_a_revision_outside_the_current_page(dashboard: TestClient) -> None:
+def test_profile_compare_accepts_a_revision_outside_the_current_page(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Profile compare")["scope_id"]
     _profile(dashboard, scope, "# First profile\n\nOriginal preference.")
     path = f"/v1/scopes/{scope}/artifacts/profile/profile"
@@ -436,7 +442,8 @@ def test_prompt_comparison_rejects_invalid_versions_without_losing_history(dashb
         assert ("Newer comparison instructions." in response.text) == (compare == "2")
 
 
-def test_prompt_history_without_saved_configuration_does_not_show_builtin(dashboard: TestClient) -> None:
+def test_prompt_history_without_saved_configuration_does_not_show_builtin(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Unsaved prompt history")["scope_id"]
     response = dashboard.get(
         "/dashboard/prompts",
@@ -544,7 +551,8 @@ def _reading(html: str) -> str:
     return html.split('id="note-reading"', 1)[1]
 
 
-def test_atomic_memory_history_compares_its_own_revisions_read_only(dashboard: TestClient) -> None:
+def test_atomic_memory_history_compares_its_own_revisions_read_only(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Atomic memory history")["scope_id"]
     artifact_id = _revised_memory(dashboard, scope)
     page = dashboard.get(
@@ -559,7 +567,8 @@ def test_atomic_memory_history_compares_its_own_revisions_read_only(dashboard: T
     assert "/dashboard/rollback" not in page.text
 
 
-def test_atomic_memory_history_link_opens_that_exact_revision(dashboard: TestClient) -> None:
+def test_atomic_memory_history_link_opens_that_exact_revision(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Atomic memory navigation")["scope_id"]
     artifact_id = _revised_memory(dashboard, scope)
     current = dashboard.get("/dashboard/notes", params={"scope": scope, "lang": "en"})
@@ -578,7 +587,8 @@ def test_atomic_memory_history_link_opens_that_exact_revision(dashboard: TestCli
     assert "Revised note." not in reading
 
 
-def test_notes_directory_link_drops_the_previous_notes_revision_cursor(dashboard: TestClient) -> None:
+def test_notes_directory_link_drops_the_previous_notes_revision_cursor(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Atomic memory cursor")["scope_id"]
     for index in range(PAGE_SIZE + 1):
         remembered = dashboard.post(
@@ -607,7 +617,8 @@ def test_notes_directory_link_drops_the_previous_notes_revision_cursor(dashboard
     assert "Revision history" in following.text
 
 
-def test_atomic_memory_replace_rejects_rollback_fields(dashboard: TestClient) -> None:
+def test_atomic_memory_replace_rejects_rollback_fields(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Atomic memory rollback")["scope_id"]
     artifact_id = _revised_memory(dashboard, scope)
     path = f"/v1/scopes/{scope}/artifacts/atomic-memory/{artifact_id}"
@@ -621,7 +632,8 @@ def test_atomic_memory_replace_rejects_rollback_fields(dashboard: TestClient) ->
     assert dashboard.get(path).json()["revision"] == 2
 
 
-def test_rollback_rejects_a_cross_origin_request(dashboard: TestClient) -> None:
+def test_rollback_rejects_a_cross_origin_request(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Rollback origin")["scope_id"]
     _profile(dashboard, scope, "# First profile\n\nOriginal preference.")
     path = f"/v1/scopes/{scope}/artifacts/profile/profile"
@@ -647,7 +659,8 @@ def test_rollback_rejects_a_cross_origin_request(dashboard: TestClient) -> None:
     assert dashboard.get(path).json()["revision"] == 2
 
 
-def test_topic_history_cursor_does_not_follow_a_link_to_another_topic(dashboard: TestClient) -> None:
+def test_topic_history_cursor_does_not_follow_a_link_to_another_topic(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Topic history cursor")["scope_id"]
     ids = []
     for title in ("Topic A", "Topic B"):
@@ -752,7 +765,8 @@ def test_legacy_skill_history_remains_readable_without_package_name_compatibilit
     assert "+ Run current tests." in unescape(opened.text)
 
 
-def test_dashboard_rolls_back_experience_skill_topic_and_handoff(dashboard: TestClient) -> None:
+def test_dashboard_rolls_back_experience_skill_topic_and_handoff(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Family rollback")["scope_id"]
     experience = dashboard.post(
         f"/v1/scopes/{scope}/artifacts",
@@ -943,7 +957,8 @@ def test_profile_evidence_authentication_recovers_exact_revision(dashboard):
     assert second_source["source_id"] not in next_url
 
 
-def test_handoff_download_stays_exact_and_retains_all_citations(dashboard):
+def test_handoff_download_stays_exact_and_retains_all_citations(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Exact downloads")["scope_id"]
     ref = commit_handoff(dashboard, scope)
     path = f"/v1/scopes/{scope}/artifacts/handoff/{ref['artifact_id']}"
@@ -1075,7 +1090,8 @@ def test_sign_in_preserves_theme_and_language_in_reading_return(dashboard):
     assert resumed.url.query.decode() == urlsplit(next_url).query
 
 
-def test_invalid_and_missing_downloads_never_become_attachments(dashboard):
+def test_invalid_and_missing_downloads_never_become_attachments(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Download errors")["scope_id"]
     ref = commit_handoff(dashboard, scope)
     base = {"scope": scope, "artifact": ref["artifact_id"], "revision": "1"}
@@ -1089,7 +1105,8 @@ def test_invalid_and_missing_downloads_never_become_attachments(dashboard):
     assert "handoff-detail" in missing.text
 
 
-def test_collection_download_links_use_each_records_revision(dashboard):
+def test_collection_download_links_use_each_records_revision(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Download list")["scope_id"]
     ref = commit_handoff(dashboard, scope)
     page = dashboard.get("/dashboard/handoff", params={"scope": scope, "lang": "en"})
@@ -1099,7 +1116,8 @@ def test_collection_download_links_use_each_records_revision(dashboard):
     assert dashboard.get(url).status_code == 200
 
 
-def test_login_body_limit_and_invalid_directory_return(dashboard):
+def test_login_body_limit_and_invalid_directory_return(shared_dashboard):
+    dashboard = shared_dashboard
     response = dashboard.post(
         "/dashboard/session", content=b"token=" + b"x" * 32768, headers={"Origin": "http://testserver"}
     )
@@ -1121,7 +1139,8 @@ def test_login_body_limit_and_invalid_directory_return(dashboard):
         assert dashboard.get(download).status_code == 200
 
 
-def test_notes_selection_keeps_directory_and_replaces_detail_in_place(dashboard):
+def test_notes_selection_keeps_directory_and_replaces_detail_in_place(shared_dashboard):
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Notes split view")["scope_id"]
     artifact_id = _revised_memory(dashboard, scope)
     dashboard.post("/v1/memory/remember", json={"scope_id": scope, "kind": "fact", "text": "Another saved note."})

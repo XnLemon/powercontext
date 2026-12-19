@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event, insert, select, update
@@ -54,17 +58,37 @@ from powercontext.builtin.statistics.models import ProcessingObservation
 from powercontext.builtin.tags import ArtifactTagTarget
 from tests.processing_claims import claim_intent, expire_claim, hold_claim
 
+_RUNTIME_TEMPLATE: tuple[Path, tuple[str, str]] | None = None
+
+
+async def _ensure_runtime_template() -> tuple[Path, tuple[str, str]]:
+    global _RUNTIME_TEMPLATE
+    if _RUNTIME_TEMPLATE is None:
+        directory = Path(tempfile.mkdtemp(prefix="pc-proc-status-tpl-"))
+        atexit.register(shutil.rmtree, directory, True)
+        template = directory / "inspection.db"
+        async with open_builtin_runtime(
+            BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{template}"))
+        ) as rt:
+            assert rt.scopes is not None
+            first = (
+                await rt.scopes.create(ScopeDraft(title="first", summary="first", idempotency_key="first"))
+            ).scope_id
+            second = (
+                await rt.scopes.create(ScopeDraft(title="second", summary="second", idempotency_key="second"))
+            ).scope_id
+        _RUNTIME_TEMPLATE = (template, (first, second))
+    return _RUNTIME_TEMPLATE
+
 
 @asynccontextmanager
 async def _runtime(tmp_path):
+    template, scopes = await _ensure_runtime_template()
+    db_path = tmp_path / "inspection.db"
+    shutil.copyfile(template, db_path)
     async with open_builtin_runtime(
-        BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'inspection.db'}"))
+        BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"))
     ) as runtime:
-        assert runtime.scopes is not None
-        scopes = tuple([
-            (await runtime.scopes.create(ScopeDraft(title=name, summary=name, idempotency_key=name))).scope_id
-            for name in ("first", "second")
-        ])
         yield runtime, scopes
 
 

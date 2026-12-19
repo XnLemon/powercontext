@@ -14,13 +14,18 @@
 
 """Exercise HTML against real runtime operations and isolated databases."""
 
+import atexit
+import functools
 import re
+import shutil
+import tempfile
 from datetime import UTC, datetime
 from html import unescape
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -45,12 +50,38 @@ from powercontext.server.settings import (
 )
 
 
+@functools.lru_cache(maxsize=1)
+def _dashboard_template_db() -> Path:
+    directory = Path(tempfile.mkdtemp(prefix="pc-dashboard-template-"))
+    atexit.register(shutil.rmtree, directory, True)
+    template = directory / "data.db"
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{template}"),
+            mcp=McpConfig(enabled=False),
+            dashboard=DashboardConfig(enabled=True),
+            access=AccessControlConfig(mode="enforced"),
+            auth=BearerAuthConfig(token=SecretStr("dashboard-template-seed")),
+        ),
+    )
+    with TestClient(app):
+        pass
+    return template
+
+
+def seed_dashboard_db(destination: Path) -> Path:
+    """Copy a pre-migrated empty SQLite Server database to avoid per-test migration startup."""
+    shutil.copyfile(_dashboard_template_db(), destination)
+    return destination
+
+
 @pytest.fixture
 def dashboard(tmp_path: Path):
     token = token_urlsafe(24)
+    db_path = seed_dashboard_db(tmp_path / "data.db")
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/data.db"),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
             mcp=McpConfig(enabled=False),
             dashboard=DashboardConfig(enabled=True),
             access=AccessControlConfig(mode="enforced"),
@@ -62,7 +93,40 @@ def dashboard(tmp_path: Path):
         yield client
 
 
-def test_dashboard_assets_revalidate_after_an_update(dashboard: TestClient) -> None:
+@pytest.fixture(scope="module")
+def _shared_dashboard_client(tmp_path_factory: pytest.TempPathFactory):
+    token = token_urlsafe(24)
+    db_path = seed_dashboard_db(tmp_path_factory.mktemp("shared-dashboard") / "data.db")
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
+            mcp=McpConfig(enabled=False),
+            dashboard=DashboardConfig(enabled=True),
+            access=AccessControlConfig(mode="enforced"),
+            auth=BearerAuthConfig(token=SecretStr(token)),
+        ),
+    )
+    with TestClient(app) as client:
+        yield client, token
+
+
+@pytest.fixture
+def shared_dashboard(_shared_dashboard_client):
+    """Module-scoped authenticated TestClient for read-only and self-scoped Dashboard tests."""
+    client, token = _shared_dashboard_client
+    client.cookies.clear()
+    client.headers.clear()
+    client.headers["Authorization"] = f"Bearer {token}"
+    try:
+        yield client
+    finally:
+        client.cookies.clear()
+        client.headers.clear()
+        client.headers["Authorization"] = f"Bearer {token}"
+
+
+def test_dashboard_assets_revalidate_after_an_update(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     for path in ("layout.css", "vendor/htmx.min.js", "vendor/tabler.min.js"):
         response = dashboard.get(f"/dashboard/static/{path}")
         assert response.status_code == 200
@@ -88,17 +152,17 @@ def test_personal_dashboard_opens_without_models_or_saved_content(dashboard: Tes
     assert "Use uv for dependency management." in dashboard.get("/dashboard/notes").text
 
 
-def test_topic_dashboard_opens_without_content(dashboard: TestClient) -> None:
-    topics = dashboard.get("/dashboard/topics", params={"lang": "en"})
+def test_topic_dashboard_opens_without_content(shared_dashboard: TestClient) -> None:
+    topics = shared_dashboard.get("/dashboard/topics", params={"lang": "en"})
     assert topics.status_code == 200
     assert "Topic Memory" in topics.text
     assert "Prompt configuration" not in topics.text
     assert "Artifacts" not in topics.text
 
 
-def test_prompt_and_profile_dashboards_open_without_content(dashboard: TestClient) -> None:
-    prompts = dashboard.get("/dashboard/prompts", params={"lang": "en"})
-    profile = dashboard.get("/dashboard/profile", params={"lang": "en"})
+def test_prompt_and_profile_dashboards_open_without_content(shared_dashboard: TestClient) -> None:
+    prompts = shared_dashboard.get("/dashboard/prompts", params={"lang": "en"})
+    profile = shared_dashboard.get("/dashboard/profile", params={"lang": "en"})
     assert prompts.status_code == 200
     assert "Prompts" in prompts.text
     assert profile.status_code == 200
@@ -107,9 +171,9 @@ def test_prompt_and_profile_dashboards_open_without_content(dashboard: TestClien
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_dashboard_displays_topic_and_profile_prompts(dashboard: TestClient, language: str) -> None:
-    scope = create_scope(dashboard, "Prompt visibility")["scope_id"]
-    response = dashboard.get("/dashboard/prompts", params={"scope": scope, "lang": language})
+def test_dashboard_displays_topic_and_profile_prompts(shared_dashboard: TestClient, language: str) -> None:
+    scope = create_scope(shared_dashboard, "Prompt visibility")["scope_id"]
+    response = shared_dashboard.get("/dashboard/prompts", params={"scope": scope, "lang": language})
     assert response.status_code == 200
     assert response.text.count('class="supporting-details prompt-group mb-3"') == 6
     assert CATALOGS[language]["prompt_topic_conditional"] in response.text
@@ -123,7 +187,7 @@ def test_dashboard_displays_topic_and_profile_prompts(dashboard: TestClient, lan
         "topic_memory.reconcile",
         "profile.generate",
     ):
-        configuration = dashboard.get(f"/v1/scopes/{scope}/prompts/{key}")
+        configuration = shared_dashboard.get(f"/v1/scopes/{scope}/prompts/{key}")
         assert configuration.status_code == 200
         instructions = configuration.json()["builtin"]["instructions"]
         assert instructions
@@ -132,12 +196,12 @@ def test_dashboard_displays_topic_and_profile_prompts(dashboard: TestClient, lan
         assert CATALOGS[language][key] in response.text
 
 
-def test_dashboard_favicons_use_square_viewports(dashboard: TestClient) -> None:
-    home = dashboard.get("/")
+def test_dashboard_favicons_use_square_viewports(shared_dashboard: TestClient) -> None:
+    home = shared_dashboard.get("/")
     icons = re.findall(r'<link rel="icon"[^>]*href="([^"]+)"', home.text)
     assert icons
     for link in icons:
-        icon = dashboard.get(link)
+        icon = shared_dashboard.get(link)
         assert icon.status_code == 200
         assert icon.headers["content-type"].startswith("image/svg+xml")
         viewbox = re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', icon.text)
@@ -148,7 +212,12 @@ def test_dashboard_favicons_use_square_viewports(dashboard: TestClient) -> None:
 def create_scope(client: TestClient, title: str, parent: str | None = None) -> dict[str, Any]:
     result = client.post(
         "/v1/scopes",
-        json={"title": title, "summary": f"Work on {title}", "parent_scope_id": parent, "idempotency_key": title},
+        json={
+            "title": title,
+            "summary": f"Work on {title}",
+            "parent_scope_id": parent,
+            "idempotency_key": f"{title}-{uuid4().hex[:8]}",
+        },
     )
     assert result.status_code == 201
     return result.json()
@@ -444,7 +513,8 @@ def collect_pages(client: TestClient, first: str, route: str, identity: str) -> 
         current = next_page.text
 
 
-def test_topic_pagination_keeps_every_record_readable(dashboard: TestClient) -> None:
+def test_topic_pagination_keeps_every_record_readable(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Long topic directory")["scope_id"]
     expected = set()
     for index in range(51):
@@ -466,7 +536,8 @@ def test_topic_pagination_keeps_every_record_readable(dashboard: TestClient) -> 
     assert collect_pages(dashboard, first.text, "/dashboard/topics", "topic_artifact") == expected
 
 
-def test_memory_pagination_and_deep_link_select_the_corresponding_text(dashboard: TestClient) -> None:
+def test_memory_pagination_and_deep_link_select_the_corresponding_text(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Long memory")["scope_id"]
     for index in range(75):
         response = dashboard.post(
@@ -489,7 +560,8 @@ def test_memory_pagination_and_deep_link_select_the_corresponding_text(dashboard
     assert dashboard.get("/dashboard/notes", params={"scope": scope, "notes_history": "invalid"}).status_code == 422
 
 
-def test_memory_search_preserves_scope_references_and_result_pagination(dashboard: TestClient) -> None:
+def test_memory_search_preserves_scope_references_and_result_pagination(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Searchable memory")["scope_id"]
     other = create_scope(dashboard, "Separate memory")["scope_id"]
     for index in range(9):
@@ -632,7 +704,8 @@ def test_memory_search_modes_surface_semantic_hits_and_keep_navigation(tmp_path:
         assert 'class="text-secondary memory-search-mode"' not in invalid.text
 
 
-def test_collection_errors_return_to_a_readable_list(dashboard: TestClient) -> None:
+def test_collection_errors_return_to_a_readable_list(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Recoverable collections")["scope_id"]
     for page, selection, empty_label in [
         ("notes", {"notes_page": "99"}, "notes_empty"),
@@ -651,7 +724,8 @@ def test_collection_errors_return_to_a_readable_list(dashboard: TestClient) -> N
 
 
 @pytest.mark.parametrize("family", ["experience", "skill"])
-def test_method_pagination_returns_to_the_previous_records(dashboard: TestClient, family: str) -> None:
+def test_method_pagination_returns_to_the_previous_records(shared_dashboard: TestClient, family: str) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Long library")["scope_id"]
     source = dashboard.post(
         "/v1/sources/content",
@@ -699,7 +773,8 @@ def test_method_pagination_returns_to_the_previous_records(dashboard: TestClient
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
-def test_experience_search_filters_results_and_restores_browsing(dashboard: TestClient, language: str) -> None:
+def test_experience_search_filters_results_and_restores_browsing(shared_dashboard: TestClient, language: str) -> None:
+    dashboard = shared_dashboard
     labels = CATALOGS[language]
     scope = create_scope(dashboard, f"Experience search {language}")["scope_id"]
     source = capture_source(dashboard, scope, "Search the dashboard experiences.")
@@ -739,7 +814,8 @@ def test_experience_search_filters_results_and_restores_browsing(dashboard: Test
     assert labels["experience_empty"] not in empty.text
 
 
-def test_experience_search_preserves_query_and_page_through_detail_and_back(dashboard: TestClient) -> None:
+def test_experience_search_preserves_query_and_page_through_detail_and_back(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Experience search paging")["scope_id"]
     source = capture_source(dashboard, scope, "Page through the matching experiences.")
     for index in range(7):
@@ -773,7 +849,8 @@ def test_experience_search_preserves_query_and_page_through_detail_and_back(dash
     assert record_links(restored.text, "/dashboard/experience", "artifact") == page_records
 
 
-def test_skill_search_preserves_the_result_page_through_detail_and_back(dashboard: TestClient) -> None:
+def test_skill_search_preserves_the_result_page_through_detail_and_back(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Skill search paging")["scope_id"]
     source = capture_source(dashboard, scope, "Page through the matching skills.")
     for index in range(7):
@@ -796,7 +873,8 @@ def test_skill_search_preserves_the_result_page_through_detail_and_back(dashboar
 
 
 @pytest.mark.parametrize("family", ["experience", "skill"])
-def test_methods_return_uses_the_current_language(dashboard: TestClient, family: str) -> None:
+def test_methods_return_uses_the_current_language(shared_dashboard: TestClient, family: str) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, f"{family} language return")["scope_id"]
     source = capture_source(dashboard, scope, f"Keep the {family} language searchable.")
     if family == "experience":
@@ -865,7 +943,8 @@ def test_methods_return_to_rejects_oversized_context() -> None:
     ],
     ids=["backslash", "special", "long"],
 )
-def test_experience_search_accepts_edge_query_text(dashboard: TestClient, query: str, text: str) -> None:
+def test_experience_search_accepts_edge_query_text(shared_dashboard: TestClient, query: str, text: str) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Experience edge queries")["scope_id"]
     source = capture_source(dashboard, scope, "Keep edge queries searchable.")
     create_experience(dashboard, scope, source, situation="needle path", lesson="Keep the needle path")
@@ -882,7 +961,8 @@ def test_experience_search_accepts_edge_query_text(dashboard: TestClient, query:
     assert restored.url.params["q"] == query
 
 
-def test_experience_detail_rejects_a_foreign_return_to(dashboard: TestClient) -> None:
+def test_experience_detail_rejects_a_foreign_return_to(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Experience return boundary")["scope_id"]
     other = create_scope(dashboard, "Other experience return")["scope_id"]
     source = capture_source(dashboard, scope, "Keep the return inside its scope.")
@@ -903,7 +983,8 @@ def test_experience_detail_rejects_a_foreign_return_to(dashboard: TestClient) ->
     assert "q" not in restored.url.params
 
 
-def test_experience_search_state_survives_compare_and_rollback(dashboard: TestClient) -> None:
+def test_experience_search_state_survives_compare_and_rollback(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Experience search history")["scope_id"]
     content = {
         "situation": "Reviewing the needle search",
@@ -998,7 +1079,8 @@ def test_experience_search_retry_keeps_the_result_page(dashboard: TestClient, mo
     assert 'name="experience_page"' not in form[0]
 
 
-def test_out_of_range_result_page_retry_returns_to_the_first_page(dashboard: TestClient) -> None:
+def test_out_of_range_result_page_retry_returns_to_the_first_page(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Experience page range")["scope_id"]
     source = capture_source(dashboard, scope, "Keep the page range searchable.")
     create_experience(dashboard, scope, source, situation="needle range", lesson="Keep the needle range")
@@ -1061,7 +1143,8 @@ def test_experience_detail_error_returns_to_the_search_page(dashboard: TestClien
     assert restored.url.params["q"] == "needle"
 
 
-def test_skill_with_usage_provenance_is_readable_and_searchable(dashboard: TestClient) -> None:
+def test_skill_with_usage_provenance_is_readable_and_searchable(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Skill review")["scope_id"]
     source = dashboard.post(
         "/v1/sources/content",
@@ -1153,7 +1236,8 @@ def test_skill_with_usage_provenance_is_readable_and_searchable(dashboard: TestC
     )
 
 
-def test_memory_exact_revision_and_cross_scope_isolation(dashboard: TestClient) -> None:
+def test_memory_exact_revision_and_cross_scope_isolation(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     first = create_scope(dashboard, "Library")
     other = create_scope(dashboard, "Unrelated")
     saved = dashboard.post(
@@ -1304,9 +1388,10 @@ def test_reviewed_methods_link_to_exact_memory_evidence(dashboard: TestClient) -
 
 def test_authentication_recovers_without_exposing_credentials(tmp_path: Path) -> None:
     token = token_urlsafe(24)
+    db_path = seed_dashboard_db(tmp_path / "auth.db")
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/auth.db"),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
             dashboard=DashboardConfig(enabled=True),
             auth=BearerAuthConfig(enabled=True, token=SecretStr(token)),
             mcp=McpConfig(enabled=False),
@@ -1342,9 +1427,10 @@ def test_authentication_recovers_without_exposing_credentials(tmp_path: Path) ->
 
 def test_sign_in_returns_to_selected_scope(tmp_path: Path) -> None:
     token = token_urlsafe(24)
+    db_path = seed_dashboard_db(tmp_path / "auth-scope.db")
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/auth-scope.db"),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
             dashboard=DashboardConfig(enabled=True),
             auth=BearerAuthConfig(enabled=True, token=SecretStr(token)),
             mcp=McpConfig(enabled=False),
@@ -1396,7 +1482,8 @@ def commit_handoff(dashboard: TestClient, scope: str) -> dict[str, Any]:
     return committed.json()["reference"]
 
 
-def test_committed_handoff_json_and_its_sources_are_readable(dashboard: TestClient) -> None:
+def test_committed_handoff_json_and_its_sources_are_readable(shared_dashboard: TestClient) -> None:
+    dashboard = shared_dashboard
     scope = create_scope(dashboard, "Contract review")["scope_id"]
     record = commit_handoff(dashboard, scope)
     query = {"scope": scope, "artifact": record["artifact_id"], "revision": record["revision"]}
@@ -1422,7 +1509,7 @@ def test_dashboard_is_opt_in_and_enforced_access_requires_the_static_token_profi
     from powercontext.server.authentication import StaticBearerAuthenticationProvider
 
     monkeypatch.setenv("POWERCONTEXT_SERVER_DASHBOARD_ENABLED", "false")
-    database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/disabled.db")
+    database = SQLiteConfig(url=f"sqlite+aiosqlite:///{seed_dashboard_db(tmp_path / 'disabled.db')}")
     settings = ServerSettings(database=database, mcp=McpConfig(enabled=False))
     with TestClient(create_server_app(settings=settings)) as client:
         assert client.get("/health/ready").status_code == 200
@@ -1451,7 +1538,7 @@ def test_dashboard_is_opt_in_and_enforced_access_requires_the_static_token_profi
 def test_disabled_dashboard_does_not_offer_token_login(tmp_path: Path) -> None:
     token = token_urlsafe(24)
     settings = ServerSettings(
-        database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/disabled-auth.db"),
+        database=SQLiteConfig(url=f"sqlite+aiosqlite:///{seed_dashboard_db(tmp_path / 'disabled-auth.db')}"),
         dashboard=DashboardConfig(enabled=False),
         access=AccessControlConfig(mode="enforced"),
         auth=BearerAuthConfig(token=SecretStr(token)),

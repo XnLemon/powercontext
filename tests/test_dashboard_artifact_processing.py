@@ -49,8 +49,10 @@ from tests.builtin.runtime.test_processing_scheduler import _Launcher, _request,
 from tests.builtin.test_processing_status import _run_record, _runtime, _topic_budget
 from tests.e2e.test_access_control_regressions import _grant, _resource, _scope, _server
 from tests.processing_claims import claim_intent
+from tests.test_dashboard import _shared_dashboard_client as _shared_dashboard_client
 from tests.test_dashboard import create_scope
 from tests.test_dashboard import dashboard as dashboard
+from tests.test_dashboard import shared_dashboard as shared_dashboard
 from tests.test_dashboard_profile_handoff import _profile
 
 
@@ -66,13 +68,13 @@ from tests.test_dashboard_profile_handoff import _profile
         ("prompts", {}, "prompt"),
     ],
 )
-def test_empty_artifact_pages_offer_independent_status(dashboard, page, params, family):
-    scope = create_scope(dashboard, "Processing scope")["scope_id"]
-    response = dashboard.get(f"/dashboard/{page}", params={"scope": scope, "lang": "en", **params})
+def test_empty_artifact_pages_offer_independent_status(shared_dashboard, page, params, family):
+    scope = create_scope(shared_dashboard, "Processing scope")["scope_id"]
+    response = shared_dashboard.get(f"/dashboard/{page}", params={"scope": scope, "lang": "en", **params})
     assert response.status_code == 200, response.text
     assert f'data-family="{family}"' in response.text
     assert "data-artifact-processing" in response.text
-    status = dashboard.get(
+    status = shared_dashboard.get(
         "/dashboard/artifact-processing-status", params={"scope": scope, "family": family, "lang": "en"}
     )
     assert status.status_code == 200, status.text
@@ -93,10 +95,10 @@ def test_empty_artifact_pages_offer_independent_status(dashboard, page, params, 
         ("memory", "notes", "zh", "记忆"),
     ],
 )
-def test_processing_summary_and_drawer_localize_family(dashboard, family, page, lang, label):
-    scope = create_scope(dashboard, "Localized status")["scope_id"]
+def test_processing_summary_and_drawer_localize_family(shared_dashboard, family, page, lang, label):
+    scope = create_scope(shared_dashboard, "Localized status")["scope_id"]
     for path, extra in [(f"/dashboard/{page}", {}), ("/dashboard/artifact-processing-status", {"family": family})]:
-        response = dashboard.get(path, params={"scope": scope, "lang": lang, **extra})
+        response = shared_dashboard.get(path, params={"scope": scope, "lang": lang, **extra})
         assert response.status_code == 200
         assert f"{scope} · {label}<br>" in response.text
 
@@ -174,9 +176,9 @@ def test_retained_block_preserves_its_reason_and_window(tmp_path, stored_code, p
     asyncio.run(scenario())
 
 
-def test_unsupported_family_explains_missing_evidence(dashboard):
-    scope = create_scope(dashboard, "Unsupported family")["scope_id"]
-    response = dashboard.get(
+def test_unsupported_family_explains_missing_evidence(shared_dashboard):
+    scope = create_scope(shared_dashboard, "Unsupported family")["scope_id"]
+    response = shared_dashboard.get(
         "/dashboard/artifact-processing-status", params={"scope": scope, "family": "unknown-plugin", "lang": "en"}
     )
     assert response.status_code == 200
