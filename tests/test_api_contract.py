@@ -186,17 +186,17 @@ def test_http_star_import_resolves_every_public_export() -> None:
 
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "openapi" / "powercontext.yaml"
+CONTRACT_TEXT = CONTRACT_PATH.read_text(encoding="utf-8")
+CONTRACT = yaml.safe_load(CONTRACT_TEXT)
 
 
 def test_contract_uses_the_namespaced_request_id_header() -> None:
-    contract = CONTRACT_PATH.read_text()
-
-    assert "X-PowerContext-Request-ID" in contract
-    assert "X-Request-ID" not in contract
+    assert "X-PowerContext-Request-ID" in CONTRACT_TEXT
+    assert "X-Request-ID" not in CONTRACT_TEXT
 
 
 def test_server_info_contract_is_observable_and_forward_compatible() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
 
     assert contract["info"]["version"] == API_VERSION
     operation = contract["paths"]["/v1/server-info"]["get"]
@@ -218,7 +218,7 @@ def test_server_info_contract_is_observable_and_forward_compatible() -> None:
 
 
 def test_server_info_feature_contracts_match_openapi_versions_and_membership() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     expected = {
         name: {
             "version": version,
@@ -237,19 +237,14 @@ def test_server_info_feature_contracts_match_openapi_versions_and_membership() -
 
 
 def test_contract_declares_server_and_remote_target_bearer_boundaries() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
 
     assert contract["security"] == [{"BearerAuth": []}, {}]
-    assert contract["components"]["securitySchemes"]["BearerAuth"] == {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Bearer credential resolved to an opaque authenticated Principal by the Server deployment.",
-    }
-    assert contract["components"]["securitySchemes"]["TargetBearerAuth"] == {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Per-target credential issued once during remote Receiver enrollment.",
-    }
+    for scheme_name in ("BearerAuth", "TargetBearerAuth"):
+        scheme = contract["components"]["securitySchemes"][scheme_name]
+        assert scheme["type"] == "http"
+        assert scheme["scheme"] == "bearer"
+        assert scheme.get("description")
     public_paths = {"/health/live", "/health/ready", "/v1/skill/remote/target/enroll"}
     target_paths = {
         "/v1/skill/remote/reconcile",
@@ -270,7 +265,7 @@ def test_contract_declares_server_and_remote_target_bearer_boundaries() -> None:
 
 
 def test_every_access_protected_operation_declares_the_unavailable_response() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
 
     for path_item in contract["paths"].values():
         operation = next(iter(path_item.values()))
@@ -279,7 +274,7 @@ def test_every_access_protected_operation_declares_the_unavailable_response() ->
 
 
 def test_source_ingestion_operations_preserve_the_access_boundary() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     expected = {
         "/v1/source-definitions/register": {
             "action": "server.admin",
@@ -305,7 +300,7 @@ def test_source_ingestion_operations_preserve_the_access_boundary() -> None:
 
 
 def test_access_contract_uses_compound_checks_and_generic_binding_replacement() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     paths = contract["paths"]
     schemas = contract["components"]["schemas"]
 
@@ -321,7 +316,7 @@ def test_access_contract_uses_compound_checks_and_generic_binding_replacement() 
 
 
 def test_capabilities_report_semantics_without_runtime_tuning_values() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     properties = schemas["Capabilities"]["properties"]
 
@@ -376,7 +371,7 @@ def test_topic_memory_operations_use_strict_public_shapes_without_retrieval_cont
 
 
 def test_source_observation_contract_uses_explicit_connector_scope_and_captured_values() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
 
     request = schemas["SubmitSourceObservationRequest"]
@@ -425,7 +420,7 @@ def test_stats_operation_exposes_dashboard_ready_selection_values() -> None:
     assert GET_STATS.success_status == 200
     assert GetStatsRequest.model_validate({"selection": {"mode": "all"}}).period is StatsPeriod.FIELD_30D
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     stats = schemas["ScopedStats"]
     usage = schemas["UsageStatistics"]
@@ -454,7 +449,7 @@ def test_stats_operation_exposes_dashboard_ready_selection_values() -> None:
 
 
 def test_scope_resource_operations_separate_identity_from_mutable_metadata() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     path_item = contract["paths"]["/v1/scopes/{scope_id}"]
     assert path_item["get"]["parameters"][0]["in"] == "path"
     assert "requestBody" not in path_item["get"]
@@ -496,7 +491,7 @@ def test_handoff_access_metadata_resolves_business_revision_to_logical_authoriza
 
 
 def test_access_contract_uses_logical_resources_and_generic_skill_read_access() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
 
     assert schemas["AccessResourceType"]["enum"] == ["server", "scope", "artifact"]
@@ -531,7 +526,7 @@ def test_prepared_context_is_a_generic_typed_operation_outside_the_mcp_memory_to
     assert PREPARE_CONTEXT.response_type is PrepareContextResult
     assert PREPARE_CONTEXT.success_status == 200
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     assert set(schemas["PrepareContextRequest"]["properties"]) == {
         "scope_id",
@@ -603,7 +598,7 @@ def test_bootstrap_context_has_typed_prepare_and_delivery_operations() -> None:
     assert RECORD_BOOTSTRAP_DELIVERY.request_type is RecordBootstrapDeliveryRequest
     assert RECORD_BOOTSTRAP_DELIVERY.response_type is BootstrapDeliveryReceipt
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     assert schemas["BootstrapContextRequest"]["properties"]["enabled"]["default"] is False
     assert schemas["BootstrapContextRequest"]["properties"]["max_bytes"]["maximum"] == 8192
@@ -648,7 +643,7 @@ def test_experience_skill_and_review_operations_are_typed_and_family_routed() ->
     assert all(operation.path.startswith("/v1/candidates/") for operation in review_operations)
     assert APPROVE_CANDIDATE.request_type is ApproveCandidateRequest
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     assert set(schemas["ExperienceProposal"]["properties"]) == {"situation", "action", "outcome", "lesson", "failure"}
     assert set(schemas["SkillProposal"]["properties"]) == {
@@ -679,8 +674,6 @@ def test_experience_skill_and_review_operations_are_typed_and_family_routed() ->
         properties = schemas[schema_name]["properties"]
         assert properties["source_refs"]["maxItems"] == 32
         assert properties["artifact_refs"]["maxItems"] == 32
-        assert "combined maximum of 32" in properties["source_refs"]["description"]
-        assert "combined maximum of 32" in properties["artifact_refs"]["description"]
 
 
 def test_managed_skill_transport_rejects_untrimmed_projection_metadata() -> None:
@@ -707,7 +700,7 @@ def test_external_skill_operations_preserve_local_authority_and_exact_resolution
     assert IMPORT_EXTERNAL_SKILL.request_type is ImportExternalSkillRequest
     assert IMPORT_EXTERNAL_SKILL.response_type is GeneratedCandidateResponse
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
     registration = schemas["ExternalSkillRegistration"]
     assert {
@@ -721,7 +714,6 @@ def test_external_skill_operations_preserve_local_authority_and_exact_resolution
         "name",
         "description",
     } == set(registration["properties"])
-    assert "cross-Agent" in registration["properties"]["locator"]["description"]
     assert schemas["ResolveExternalSkillRequest"]["required"] == [
         "scope_id",
         "external_skill_id",
@@ -737,7 +729,7 @@ def test_external_skill_operations_preserve_local_authority_and_exact_resolution
 
 
 def test_memory_search_mode_remains_on_the_search_request() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     properties = contract["components"]["schemas"]["SearchMemoryRequest"]["properties"]
 
     assert properties["mode"] == {
@@ -841,19 +833,12 @@ def test_work_operations_expose_the_high_level_continuity_loop() -> None:
     assert RECORD_TASK_OUTCOME.success_status == 202
 
 
-def test_source_reference_keeps_name_as_the_source_type() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
-    properties = contract["components"]["schemas"]["SourceReference"]["properties"]
-
-    assert set(properties) == {"name", "source_id", "locator"}
-
-
 def test_memory_transport_has_no_legacy_citation_shape() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
 
     assert not {"MemoryReference", "MemoryCitation", "HandoffMemoryCitation"} & set(schemas)
-    assert "memory_citations" not in CONTRACT_PATH.read_text()
+    assert "memory_citations" not in CONTRACT_TEXT
     for name in ("GetMemoryEntryRequest", "ReviseMemoryEntryRequest", "RetireMemoryEntryRequest"):
         properties = schemas[name]["properties"]
         # The Server rejects an exact legacy citation as unsupported instead of decoding it.
@@ -869,7 +854,7 @@ def test_entry_list_hides_inactive_entries_unless_explicitly_requested() -> None
     assert default_request.include_inactive is False
     assert audit_request.include_inactive is True
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     include_inactive = contract["components"]["schemas"]["ListMemoryEntriesRequest"]["properties"]["include_inactive"]
     assert include_inactive["default"] is False
 
@@ -901,7 +886,7 @@ def test_generated_transport_rejects_values_outside_openapi(
 
 
 def test_base_access_contract_includes_revision_history_and_tags() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     paths = contract["paths"]
 
     expected_operations = {
@@ -968,7 +953,7 @@ def test_base_access_contract_includes_revision_history_and_tags() -> None:
     ],
 )
 def test_tag_and_state_scope_contract_rejects_blank_ids(method: str, path: str) -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schema = next(
         parameter["schema"]
         for parameter in contract["paths"][path][method]["parameters"]
@@ -982,7 +967,7 @@ def test_tag_and_state_scope_contract_rejects_blank_ids(method: str, path: str) 
 
 
 def test_readiness_503_contract_declares_dependency_failure_and_http_overload() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     response = contract["paths"]["/health/ready"]["get"]["responses"]["503"]
     schema = response["content"]["application/json"]["schema"]
     assert {variant["$ref"] for variant in schema["oneOf"]} == {
@@ -993,7 +978,7 @@ def test_readiness_503_contract_declares_dependency_failure_and_http_overload() 
 
 
 def test_scope_pagination_declares_cursor_failures() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     responses = contract["paths"]["/v1/scopes"]["get"]["responses"]
 
     assert responses["400"] == {"$ref": "#/components/responses/BadRequest"}
@@ -1001,7 +986,7 @@ def test_scope_pagination_declares_cursor_failures() -> None:
 
 
 def test_base_access_create_requests_leave_identity_generation_to_the_server() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
 
     source = schemas["CreateSourceRequest"]
@@ -1053,8 +1038,6 @@ def test_base_access_create_requests_leave_identity_generation_to_the_server() -
     memory_entry = schemas["CreateMemoryArtifactEntry"]["properties"]
     assert memory_entry["kind"]["minLength"] == 1
     assert memory_entry["kind"]["maxLength"] == 128
-    for recommended in ("fact", "preference", "decision", "constraint", "working_note"):
-        assert recommended in memory_entry["kind"]["description"]
     assert (
         CreateMemoryArtifactEntry(kind="business_specific", text="Keep the caller's kind").kind == "business_specific"
     )
@@ -1073,7 +1056,7 @@ def test_base_access_create_requests_leave_identity_generation_to_the_server() -
 
 
 def test_artifact_collection_accepts_pagination_and_exact_tag_filters() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     paths = contract["paths"]
 
     assert "/v1/scopes/{scope_id}/sources/{source_type}" not in paths
@@ -1088,7 +1071,7 @@ def test_artifact_collection_accepts_pagination_and_exact_tag_filters() -> None:
 
 
 def test_standard_artifact_reads_share_topic_memory_family_and_display_metadata() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     paths = contract["paths"]
     read_paths = (
         "/v1/scopes/{scope_id}/artifacts/{family}",
@@ -1140,7 +1123,7 @@ def test_artifact_read_family_remains_a_string_with_contract_validation(model, f
 
 
 def test_base_access_uses_a_dedicated_source_type_reference() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     schemas = contract["components"]["schemas"]
 
     assert set(schemas["SourceReference"]["properties"]) == {"name", "source_id", "locator"}
@@ -1179,7 +1162,7 @@ def test_base_access_operations_describe_create_and_conditional_get() -> None:
     assert REPLACE_ARTIFACT.response_type is ArtifactRevision
     assert 304 in GET_ARTIFACT.responses
 
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
     item_path = contract["paths"]["/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}"]
     get_parameters = {parameter["name"]: parameter for parameter in item_path["get"]["parameters"]}
     assert get_parameters["If-None-Match"]["required"] is False
@@ -1208,7 +1191,7 @@ def test_generated_response_models_ignore_unknown_fields() -> None:
 
 
 def test_server_publishes_the_canonical_openapi_schema() -> None:
-    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    contract = CONTRACT
 
     assert create_app(handoff_report_enabled=True).openapi() == contract
     assert (

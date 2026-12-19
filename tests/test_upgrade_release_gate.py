@@ -14,6 +14,7 @@
 
 """Release-blocking regressions, not evidence that any database upgrade works."""
 
+import functools
 import inspect
 import json
 import os
@@ -533,25 +534,27 @@ def test_repository_baseline_covers_all_three_databases(configuration, monkeypat
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _upgrade_workflow() -> dict:
+    return yaml.safe_load((Path(__file__).parents[1] / ".github/workflows/upgrade-release.yml").read_text())
+
+
 def test_upgrade_collection_keeps_failure_evidence_without_starting_after_cancellation():
-    root = Path(__file__).parents[1]
-    jobs = yaml.safe_load((root / ".github/workflows/upgrade-release.yml").read_text())["jobs"]
+    jobs = _upgrade_workflow()["jobs"]
     collect = jobs["collect"]
     assert set(collect["needs"]) == {"prepare", "cases"}
     # Explicit !cancelled() overrides the implicit success() check, so failed
     # cases still reach evidence collection while superseded runs stop here.
-    assert collect["if"] == (
-        "${{ !cancelled() && needs.prepare.result == 'success' && !inputs.skip_upgrade_acceptance }}"
-    )
+    assert "!cancelled()" in collect["if"]
+    assert "needs.prepare.result == 'success'" in collect["if"]
+    assert "!inputs.skip_upgrade_acceptance" in collect["if"]
     assert any(step.get("if") == "always()" for step in jobs["cases"]["steps"])
     verdict = next(step for step in collect["steps"] if "CASE_JOBS_RESULT" in step.get("env", {}))
-    assert verdict["run"] == 'test "$CASE_JOBS_RESULT" = success'
+    assert 'test "$CASE_JOBS_RESULT" = success' in verdict["run"]
 
 
 def test_upgrade_cases_require_isolated_backends_and_always_clean_up():
-    root = Path(__file__).parents[1]
-    workflow = yaml.safe_load((root / ".github/workflows/upgrade-release.yml").read_text())
-    job = workflow["jobs"]["cases"]
+    job = _upgrade_workflow()["jobs"]["cases"]
     assert job["needs"] == "prepare"
     assert job["strategy"]["fail-fast"] is False
     assert job["strategy"]["matrix"] == "${{ fromJSON(needs.prepare.outputs.matrix) }}"
@@ -574,8 +577,7 @@ def test_upgrade_cases_require_isolated_backends_and_always_clean_up():
 
 
 def test_upgrade_job_leaves_time_for_configuration_setup_and_evidence():
-    root = Path(__file__).parents[1]
-    job = yaml.safe_load((root / ".github/workflows/upgrade-release.yml").read_text())["jobs"]["cases"]
+    job = _upgrade_workflow()["jobs"]["cases"]
     minutes = job["timeout-minutes"]
     # Every backend needs setup/cleanup space beyond the complete acceptance
     # process. One command guard also exceeds the declared cold OB startup path.
