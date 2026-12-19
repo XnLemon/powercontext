@@ -124,7 +124,7 @@ def test_macos_build_retries_only_busy_disk_images(tmp_path, monkeypatch, failur
     assert failures[0] in (tmp_path / ".artifacts" / "macos-build.log").read_text()
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def workflow(name):
     result = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
     result["on"] = result.pop(True)
@@ -396,7 +396,10 @@ def test_website_browser_regressions_require_the_export_and_preserve_evidence():
         assert "if" not in step
         assert not step.get("continue-on-error")
     report = next(
-        step for step in steps if step.get("uses") == "./.github/actions/upload-ci-diagnostics" and "trace.zip" in step.get("with", {}).get("path", "")
+        step
+        for step in steps
+        if step.get("uses") == "./.github/actions/upload-ci-diagnostics"
+        and "trace.zip" in step.get("with", {}).get("path", "")
     )
     assert "!cancelled()" in report["if"]
     assert {"trace.zip", "homepage.png", "homepage-browser.xml"} <= {
@@ -421,9 +424,7 @@ def test_installation_roles_use_only_two_python_runners():
     verify = next(step for step in job["steps"] if "ci_installation_roles.py" in step.get("run", ""))
     assert not verify.get("continue-on-error")
     assert "if" not in verify
-    reports = next(
-        step for step in job["steps"] if "summary.json" in step.get("with", {}).get("path", "")
-    )
+    reports = next(step for step in job["steps"] if "summary.json" in step.get("with", {}).get("path", ""))
     assert reports["if"] == "always()"
     assert "logs/*.log" in reports["with"]["path"]
 
@@ -501,8 +502,9 @@ def test_managed_resource_workflow_budget_and_linux_optionality():
     main = workflow("master.yml")["jobs"]
     assert main["managed-resource-candidates"]["with"]["targets"] == '["windows-x86_64","macos-arm64","macos-x86_64"]'
     assert main["managed-resource-candidates-linux"]["with"]["targets"] == '["linux-x86_64"]'
-    assert main["managed-resource-candidates"]["with"]["concurrency_suffix"] != (
-        main["managed-resource-candidates-linux"]["with"]["concurrency_suffix"]
+    assert (
+        main["managed-resource-candidates"]["with"]["concurrency_suffix"]
+        != (main["managed-resource-candidates-linux"]["with"]["concurrency_suffix"])
     )
     assert "managed-resource-candidates-linux" not in main["ci-result"]["needs"]
     assert main["ci-result"]["needs"].count("managed-resource-candidates") == 1

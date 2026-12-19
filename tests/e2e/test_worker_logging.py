@@ -660,9 +660,7 @@ def _assert_supervisor_case_evidence(
         assert span.status.status_code == (StatusCode.ERROR if outcome == "failure" else StatusCode.UNSET), scope_id
     if outcome == "blocked":
         blocked = next(
-            r
-            for r in parent_records
-            if r.get("event") == "artifact_processing.blocked" and r.get("scope") == scope_id
+            r for r in parent_records if r.get("event") == "artifact_processing.blocked" and r.get("scope") == scope_id
         )
         worker_span = next(span for span in scope_spans if span.name == "artifact_processing.worker")
         assert worker_span.context is not None

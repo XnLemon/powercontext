@@ -29,6 +29,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -89,8 +90,8 @@ def test_one_unwritable_probe_does_not_discard_other_diagnostics(docker_probe):
     assert (docker_probe / "transactions.txt").read_text().strip() == "1"
 
 
-@functools.lru_cache(maxsize=None)
-def _load_yaml(relative: str) -> dict:
+@functools.cache
+def _load_yaml(relative: str) -> dict[str, Any]:
     return yaml.safe_load((Path(__file__).parents[1] / relative).read_text())
 
 
@@ -259,7 +260,7 @@ def test_invalid_duration_baseline_cannot_silently_change_scheduling(tmp_path):
         read_durations(path)
 
 
-def _migration_budgets(workflow_name: str, backend: str) -> list[tuple[dict, list[str], int, int]]:
+def _migration_budgets(workflow_name: str, backend: str) -> list[tuple[dict[str, Any], list[str], int, int]]:
     workflow = _load_yaml(f".github/workflows/{workflow_name}")
     budgets = []
     for job in workflow["jobs"].values():

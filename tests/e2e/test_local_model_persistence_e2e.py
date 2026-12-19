@@ -422,7 +422,9 @@ def test_real_server_model_persistence_generation_embedding_and_migration_gate(
             assert mig_blocked.get("outcome") == "rejected" and (mig_blocked.get("error") or {}).get("code") == (
                 "database_processing_migration_required"
             ), _step_failure("migration-gate", mig_blocked, modelfree_adapter)
-            assert read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content == working_modelfree_env
+            assert (
+                read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content == working_modelfree_env
+            )
             with httpx.Client(base_url=modelfree_url, trust_env=False, timeout=15.0) as client:
                 still_works = client.post(
                     f"/v1/scopes/{scope_a}/artifacts/atomic-memory/search",
@@ -497,7 +499,11 @@ def test_real_server_model_persistence_generation_embedding_and_migration_gate(
             with httpx.Client(base_url=gen_url, trust_env=False, timeout=15.0) as client:
                 note2 = client.post(
                     "/v1/sources/content",
-                    json={"scope_id": scope_b, "source_id": "note-gen-2", "content": "Workspace B upgraded to qwen-max."},
+                    json={
+                        "scope_id": scope_b,
+                        "source_id": "note-gen-2",
+                        "content": "Workspace B upgraded to qwen-max.",
+                    },
                 )
                 assert note2.is_success, note2.text
                 assert client.post("/v1/memory/flush", json={"scope_id": scope_b}).status_code == 200

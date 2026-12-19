@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -103,8 +104,8 @@ def test_internal_cache_bypasses_proxy_for_both_environment_spellings(
     assert output_value(repeated, "no_proxy") == expected
 
 
-@functools.lru_cache(maxsize=None)
-def _action_yaml(name: str) -> dict:
+@functools.cache
+def _action_yaml(name: str) -> dict[str, Any]:
     return yaml.safe_load((SCRIPT.parents[1] / f".github/actions/{name}/action.yml").read_text())
 
 

@@ -80,9 +80,7 @@ def test_shared_prompt_privacy_scrubber_matches_all_fixture_cases(case: dict[str
         assert scrubbed == prompt
 
 
-def _prepare_privacy_hook_invocation(
-    host: str, hook: Path, tmp_path: Path, prompt: object
-) -> tuple[list[str], str]:
+def _prepare_privacy_hook_invocation(host: str, hook: Path, tmp_path: Path, prompt: object) -> tuple[list[str], str]:
     if host == "antigravity":
         return (
             [sys.executable, str(hook), "pre-invocation"],

@@ -26,6 +26,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
@@ -535,7 +536,7 @@ def test_repository_baseline_covers_all_three_databases(configuration, monkeypat
 
 
 @functools.lru_cache(maxsize=1)
-def _upgrade_workflow() -> dict:
+def _upgrade_workflow() -> dict[str, Any]:
     return yaml.safe_load((Path(__file__).parents[1] / ".github/workflows/upgrade-release.yml").read_text())
 
 

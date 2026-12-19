@@ -609,9 +609,11 @@ def _stub_launcher_server(
 
     def probe(endpoint: str) -> ProbeResult:
         harness.probe_calls.append(endpoint)
-        if callable(probe_result):
-            return probe_result(endpoint)
-        return probe_result or ProbeResult(ProbeState.UNREACHABLE, "not listening")
+        if probe_result is None:
+            return ProbeResult(ProbeState.UNREACHABLE, "not listening")
+        if isinstance(probe_result, ProbeResult):
+            return probe_result
+        return probe_result(endpoint)
 
     def run_configured(settings: Any) -> None:
         harness.server_settings.append(settings)
@@ -623,7 +625,9 @@ def _stub_launcher_server(
     return harness
 
 
-def test_registration_status_does_not_query_manager_availability(tmp_path: Path) -> None:
+def test_registration_status_does_not_query_manager_availability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     adapter = FakeAdapter(tmp_path)
     definition = _definition(tmp_path)
     adapter.definition = definition
@@ -635,7 +639,7 @@ def test_registration_status_does_not_query_manager_availability(tmp_path: Path)
         support_calls += 1
         pytest.fail("registration metadata must not query the manager")
 
-    adapter.support = fail_support  # type: ignore[method-assign]
+    monkeypatch.setattr(adapter, "support", fail_support)
 
     status = ServiceController(adapter).registration_status()
 

@@ -42,7 +42,7 @@ UV = os.environ.get("POWERCONTEXT_INSTALL_UV") or shutil.which("uv")
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not UV, reason="requires Linux and real uv")
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_wheel(version: str) -> bytes:
     data = io.BytesIO()
     metadata = f"powercontext-{version}.dist-info"

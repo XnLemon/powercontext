@@ -131,7 +131,9 @@ def _invoke_hook(
     return json.loads(result.stdout)
 
 
-def _run_scope(node: str, environment: dict[str, str], action: str, *extra: str, session_id: str = "binding-probe") -> dict[str, Any]:
+def _run_scope(
+    node: str, environment: dict[str, str], action: str, *extra: str, session_id: str = "binding-probe"
+) -> dict[str, Any]:
     deadline = time.monotonic() + 10
     while True:
         result = subprocess.run(
@@ -345,54 +347,54 @@ class _MutableZCodeFaults:
         if record is not None:
             self.record = record
 
+    def _consume_post_delays(self, path: str, *, workspace_mutation: bool) -> list[float]:
+        delays: list[float] = []
+        if workspace_mutation and self.binding_delay:
+            delays.append(self.binding_delay)
+        if self.slow_initial_prepare and path == "/v1/context/prepare":
+            self.slow_initial_prepare = False
+            delays.append(SLOW_HOOK_RESPONSE_SECONDS)
+        if path == "/v1/sources/content":
+            self.capture_requests += 1
+            if self.slow_initial_capture_receipt:
+                self.slow_initial_capture_receipt = False
+                delays.append(1.2)
+            if self.delay_first_capture:
+                self.delay_first_capture = False
+                delays.append(SLOW_HOOK_RESPONSE_SECONDS)
+        if path == "/v1/memory/flush":
+            self.flush_requests += 1
+            if self.slow_flush_receipt:
+                delays.append(1.2)
+        return delays
+
     async def __call__(self, request, call_next):
+        path = request.url.path
         operation = {
             "/v1/scope-bindings/resolve": "scope_resolve",
             "/v1/context/prepare": "prepare",
             "/v1/sources/content": "capture",
             "/v1/memory/flush": "flush",
-        }.get(request.url.path)
+        }.get(path)
         if operation:
             self.record("http_start", operation=operation)
         workspace_mutation = False
-        if (request.method, request.url.path) in {
+        if (request.method, path) in {
             ("PUT", "/v1/scope-bindings"),
             ("POST", "/v1/scope-bindings/clear"),
         }:
             payload = await request.json()
             workspace_mutation = payload["key"]["kind"] == "workspace"
             if workspace_mutation:
-                self.binding_mutations.append((request.url.path, payload))
-        delay_prepare = self.slow_initial_prepare and request.url.path == "/v1/context/prepare"
-        if delay_prepare:
-            self.slow_initial_prepare = False
-        is_capture = request.url.path == "/v1/sources/content"
-        delay_capture_receipt = self.slow_initial_capture_receipt and is_capture
-        delay_first_capture = self.delay_first_capture and is_capture
-        if is_capture:
-            self.capture_requests += 1
-        if delay_capture_receipt:
-            self.slow_initial_capture_receipt = False
-        if delay_first_capture:
-            self.delay_first_capture = False
-        is_flush = request.url.path == "/v1/memory/flush"
-        if is_flush:
-            self.flush_requests += 1
-        if self.delay_retry_resolution and request.url.path == "/v1/scope-bindings/resolve":
+                self.binding_mutations.append((path, payload))
+        post_delays = self._consume_post_delays(path, workspace_mutation=workspace_mutation)
+        if self.delay_retry_resolution and path == "/v1/scope-bindings/resolve":
             await asyncio.sleep(1.2)
         response = await call_next(request)
         if operation:
             self.record("http_headers", operation=operation, status=response.status_code)
-        if workspace_mutation and self.binding_delay:
-            await asyncio.sleep(self.binding_delay)
-        if delay_prepare:
-            await asyncio.sleep(SLOW_HOOK_RESPONSE_SECONDS)
-        if delay_capture_receipt:
-            await asyncio.sleep(1.2)
-        if delay_first_capture:
-            await asyncio.sleep(SLOW_HOOK_RESPONSE_SECONDS)
-        if is_flush and self.slow_flush_receipt:
-            await asyncio.sleep(1.2)
+        for seconds in post_delays:
+            await asyncio.sleep(seconds)
         return response
 
 

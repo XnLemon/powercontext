@@ -20,7 +20,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 import yaml
@@ -52,8 +52,8 @@ def _connect(directory: Path, *options: str):
     return load_connection(directory)
 
 
-def _iter_panels(panels: list[dict]) -> list[dict]:
-    found: list[dict] = []
+def _iter_panels(panels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
     for panel in panels:
         found.append(panel)
         found.extend(_iter_panels(panel.get("panels", [])))
@@ -149,13 +149,13 @@ def test_service_dashboard_summarizes_series_and_keeps_operation_detail_in_table
 
     # In-progress gauge stays aggregated by instance/role without high-cardinality operation labels.
     in_progress_targets = [
-        target
-        for panel in all_panels
-        for target in panel.get("targets", [])
-        if "in_progress" in target.get("expr", "")
+        target for panel in all_panels for target in panel.get("targets", []) if "in_progress" in target.get("expr", "")
     ]
     assert in_progress_targets
-    assert all("sum by(instance,role)" in t["expr"] and "operation" not in t["expr"] and t.get("instant") for t in in_progress_targets)
+    assert all(
+        "sum by(instance,role)" in t["expr"] and "operation" not in t["expr"] and t.get("instant")
+        for t in in_progress_targets
+    )
 
     # Alert drill-downs encode the active role dynamically instead of matching all roles.
     alert_selectors = [
@@ -187,7 +187,9 @@ def test_alert_diagnostics_distinguish_failed_requests_from_processing_evidence(
         alert_panels = [
             panel
             for panel in _iter_panels(document["panels"])
-            if any("PowerContextSustainedTransportErrors" in t.get("root_selector", "") for t in panel.get("targets", []))
+            if any(
+                "PowerContextSustainedTransportErrors" in t.get("root_selector", "") for t in panel.get("targets", [])
+            )
         ]
         assert alert_panels, name
         alerts = alert_panels[0]
@@ -199,8 +201,12 @@ def test_alert_diagnostics_distinguish_failed_requests_from_processing_evidence(
     all_panels = _iter_panels(service["panels"])
     exprs = [target.get("expr", "") for panel in all_panels for target in panel.get("targets", [])]
     assert any('status_code=~"4..|5.."' in expr for expr in exprs)
-    assert any("status_code=~`${status_code:raw}`" in expr and "outcome=~`${log_outcome:raw}`" in expr for expr in exprs)
-    assert any(expr.startswith('{service_name=~"powercontext.*"}') and "family=~`${family:raw}`" in expr for expr in exprs)
+    assert any(
+        "status_code=~`${status_code:raw}`" in expr and "outcome=~`${log_outcome:raw}`" in expr for expr in exprs
+    )
+    assert any(
+        expr.startswith('{service_name=~"powercontext.*"}') and "family=~`${family:raw}`" in expr for expr in exprs
+    )
     assert service.get("refresh", "") == ""
 
 

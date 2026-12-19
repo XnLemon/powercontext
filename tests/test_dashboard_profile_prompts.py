@@ -23,12 +23,14 @@ from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from powercontext.builtin.artifacts.profile.generation import (
     PROFILE_INSTRUCTIONS,
@@ -43,7 +45,13 @@ from powercontext.server.dashboard.api import DashboardAPI
 from powercontext.server.dashboard.errors import ReadError
 from powercontext.server.dashboard.preferences import CATALOGS
 from powercontext.server.factory import create_server_app
-from powercontext.server.settings import DashboardConfig, McpConfig, ServerSettings
+from powercontext.server.settings import (
+    AccessControlConfig,
+    BearerAuthConfig,
+    DashboardConfig,
+    McpConfig,
+    ServerSettings,
+)
 from tests.test_dashboard import (
     _shared_dashboard_client as _shared_dashboard_client,
 )
@@ -166,6 +174,25 @@ def _prompt_card(html: str, prompt_key: str) -> str:
 
 def _links_for_path(html: str, path: str) -> list[str]:
     return [unescape(url) for url in re.findall(r'href="([^"]+)"', html) if urlsplit(unescape(url)).path == path]
+
+
+@pytest.fixture
+def isolated_dashboard(tmp_path: Path) -> Iterator[TestClient]:
+    """Fresh per-test authenticated Dashboard client for authz mutation tests."""
+    token = token_urlsafe(24)
+    db_path = seed_dashboard_db(tmp_path / "data.db")
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{db_path}"),
+            mcp=McpConfig(enabled=False),
+            dashboard=DashboardConfig(enabled=True),
+            access=AccessControlConfig(mode="enforced"),
+            auth=BearerAuthConfig(token=SecretStr(token)),
+        ),
+    )
+    with TestClient(app) as client:
+        client.headers["Authorization"] = f"Bearer {token}"
+        yield client
 
 
 @pytest.fixture
