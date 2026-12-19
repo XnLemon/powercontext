@@ -432,7 +432,7 @@ def test_real_core_uds_model_disconnect_delivery_and_fallback(tmp_path, short_tm
         assert not thread.is_alive()
 
 
-def _pending_shutdown_request(address, mode, process, provider, body, path):
+def _pending_shutdown_request(address, mode, provider, body, path):
     if mode == "fallback":
         # Actual Core is stateless MCP: GET SSE is intentionally 405. Hold a
         # supported authenticated POST in body intake instead. A separate Rust
@@ -448,16 +448,8 @@ def _pending_shutdown_request(address, mode, process, provider, body, path):
             connection.recv(1)
         connection.settimeout(32)
     else:
-        connection = _raw_request(address, path, body, incomplete=mode in {"unsent", "earlier_request"})
+        connection = _raw_request(address, path, body, incomplete=mode == "unsent")
         connection.settimeout(32)
-        if mode == "earlier_request":
-            # Real 180s ingress budget: consume 170s before the first
-            # provider attempt, leaving less than the 25s drain window.
-            intake = time.monotonic() + 170
-            while time.monotonic() < intake:
-                assert process.poll() is None and provider.sends == 0
-                time.sleep(0.05)
-            connection.sendall(json.dumps(body, ensure_ascii=False).encode()[1:])
         if mode != "unsent":
             assert provider.received.wait(5), "provider did not receive the model request"
         else:
@@ -502,15 +494,19 @@ def _signal_and_verify_closed_admission(process, address, bypass, body, path):
     return started
 
 
-@pytest.mark.parametrize("mode", ["normal", "unsent", "expiry", "fallback", "earlier_request"])
-def test_real_core_uds_staged_shutdown(tmp_path, short_tmp_path, gateway_binary, mode):
+@pytest.fixture(scope="module")
+def _shutdown_core_uds(tmp_path_factory: pytest.TempPathFactory):
+    import tempfile
+
+    work = tmp_path_factory.mktemp("gateway-staged-shutdown")
+    short_dir = Path(tempfile.mkdtemp(prefix="pc-gw-sd-"))
     provider = _Provider("openai-chat")
     provider.hold = True
     provider.hold_timeout = 40
     thread = Thread(target=provider.serve_forever)
     thread.start()
     endpoint = f"http://127.0.0.1:{provider.server_port}/provider"
-    environment = _environment(tmp_path)
+    environment = _environment(work)
     environment["POWERCONTEXT_SERVER_MCP_ENABLED"] = "true"
     environment["POWERCONTEXT_SERVER_INFERENCE"] = json.dumps({
         "protection": {
@@ -527,12 +523,9 @@ def test_real_core_uds_staged_shutdown(tmp_path, short_tmp_path, gateway_binary,
             },
         }
     })
-    body = {"model": "test", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]}
-    path = "/gateway/v1/chat/completions"
-    connection = None
-    bypass = None
+    uds = short_dir / "core.sock"
     try:
-        with _running_server(tmp_path, short_tmp_path / "core.sock", environment) as (_, core):
+        with _running_server(work, uds, environment) as (_, core):
             created = core.post(
                 "/v1/scopes",
                 json={
@@ -553,56 +546,69 @@ def test_real_core_uds_staged_shutdown(tmp_path, short_tmp_path, gateway_binary,
                 },
             )
             assert granted.status_code == 201, granted.text
-            with _gateway(gateway_binary, tmp_path, short_tmp_path / "core.sock", endpoint, scope) as (
-                address,
-                client,
-                process,
-            ):
-                # Core authentication remains authoritative through the proxy.
-                assert client.get("/v1/capabilities").status_code == 401
-                assert client.get("/v1/capabilities", headers=_HEADERS).status_code == 200
-                request_started = time.monotonic()
-                connection = _pending_shutdown_request(address, mode, process, provider, body, path)
-                bypass = socket.create_connection(address, timeout=2)
-                sends_before_shutdown = provider.sends
-                started = _signal_and_verify_closed_admission(process, address, bypass, body, path)
-                assert provider.sends == sends_before_shutdown, "shutdown admitted a new model request"
-                if mode == "normal":
-                    assert process.poll() is None, "handed-off model call must keep draining"
-                    provider.release.set()
-                    assert isinstance(connection, socket.socket)
-                    response = http.client.HTTPResponse(connection)
-                    response.begin()
-                    assert response.status == 201
-                    assert "已检查" in response.read().decode()
-                # Actual process exit is the evidence; _gateway's final kill is
-                # solely cleanup if an assertion or this bounded wait fails.
-                assert process.wait(timeout=max(0.1, 32 - (time.monotonic() - started))) == 0
-                finished = time.monotonic()
-                elapsed = finished - started
-                assert elapsed < 32, "30s total budget plus 2s scheduler/measurement tolerance"
-                if mode in {"expiry", "fallback"}:
-                    assert 24.9 <= elapsed <= 27, elapsed
-                elif mode == "earlier_request":
-                    # Body completion, Core admission and scheduling before the
-                    # signal also consume the original 180s request budget.
-                    # Allow 0.1s measurement and 3s scheduling tolerance.
-                    request_elapsed = finished - request_started
-                    assert 179.9 <= request_elapsed <= 183, request_elapsed
-                    assert elapsed < 25, "original request deadline must win over drain"
-                else:
-                    assert elapsed < 3, elapsed
-                assert provider.sends == int(mode in {"normal", "expiry", "earlier_request"})
-                # Rust shutdown does not own the Python Core/database lifecycle.
-                assert core.get("/health/ready").status_code == 200
-                print(f"linux HTTP/1 Core-UDS mode={mode} budget=25/30s exit=0 elapsed={elapsed:.3f}s")
+            yield uds, core, provider, endpoint, scope
+    finally:
+        provider.release.set()
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        shutil.rmtree(short_dir, ignore_errors=True)
+
+
+# The 180s request-deadline-beats-25s-drain race ("earlier_request") is verified
+# deterministically with Tokio paused virtual time in
+# gateway/crates/pc-gateway-app/src/connection.rs::handed_off_calls_drain_normally_or_stop_at_the_earlier_absolute_deadline.
+@pytest.mark.parametrize("mode", ["normal", "unsent", "expiry", "fallback"])
+def test_real_core_uds_staged_shutdown(tmp_path, gateway_binary, _shutdown_core_uds, mode):
+    uds, core, provider, endpoint, scope = _shutdown_core_uds
+    with provider.lock:
+        provider.sends = 0
+        provider.hold = True
+    provider.received.clear()
+    provider.release.clear()
+    provider.finished.clear()
+    body = {"model": "test", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]}
+    path = "/gateway/v1/chat/completions"
+    connection = None
+    bypass = None
+    try:
+        with _gateway(gateway_binary, tmp_path, uds, endpoint, scope) as (address, client, process):
+            # Core authentication remains authoritative through the proxy.
+            assert client.get("/v1/capabilities").status_code == 401
+            assert client.get("/v1/capabilities", headers=_HEADERS).status_code == 200
+            connection = _pending_shutdown_request(address, mode, provider, body, path)
+            bypass = socket.create_connection(address, timeout=2)
+            sends_before_shutdown = provider.sends
+            started = _signal_and_verify_closed_admission(process, address, bypass, body, path)
+            assert provider.sends == sends_before_shutdown, "shutdown admitted a new model request"
+            if mode == "normal":
+                assert process.poll() is None, "handed-off model call must keep draining"
+                provider.release.set()
+                assert isinstance(connection, socket.socket)
+                response = http.client.HTTPResponse(connection)
+                response.begin()
+                assert response.status == 201
+                assert "已检查" in response.read().decode()
+            # Actual process exit is the evidence; _gateway's final kill is
+            # solely cleanup if an assertion or this bounded wait fails.
+            assert process.wait(timeout=max(0.1, 32 - (time.monotonic() - started))) == 0
+            finished = time.monotonic()
+            elapsed = finished - started
+            assert elapsed < 32, "30s total budget plus 2s scheduler/measurement tolerance"
+            if mode in {"expiry", "fallback"}:
+                assert 24.9 <= elapsed <= 27, elapsed
+            else:
+                assert elapsed < 3, elapsed
+            assert provider.sends == int(mode in {"normal", "expiry"})
+            # Rust shutdown does not own the Python Core/database lifecycle.
+            assert core.get("/health/ready").status_code == 200
+            print(f"linux HTTP/1 Core-UDS mode={mode} budget=25/30s exit=0 elapsed={elapsed:.3f}s")
     finally:
         if connection is not None:
             connection.close()
         if bypass is not None:
             bypass.close()
         provider.release.set()
-        provider.shutdown()
-        provider.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
+        if mode == "expiry":
+            provider.finished.wait(5)

@@ -66,24 +66,6 @@ def hook_timeline(request: pytest.FixtureRequest):
     return record
 
 
-def _http_timing(record):
-    async def middleware(request, call_next):
-        operation = {
-            "/v1/scope-bindings/resolve": "scope_resolve",
-            "/v1/context/prepare": "prepare",
-            "/v1/sources/content": "capture",
-            "/v1/memory/flush": "flush",
-        }.get(request.url.path)
-        if operation:
-            record("http_start", operation=operation)
-        response = await call_next(request)
-        if operation:
-            record("http_headers", operation=operation, status=response.status_code)
-        return response
-
-    return middleware
-
-
 class DeterministicSourcePipeline:
     def __init__(self, delay: float = 0) -> None:
         self.delay = delay
@@ -149,7 +131,7 @@ def _invoke_hook(
     return json.loads(result.stdout)
 
 
-def _run_scope(node: str, environment: dict[str, str], action: str, *extra: str) -> dict[str, Any]:
+def _run_scope(node: str, environment: dict[str, str], action: str, *extra: str, session_id: str = "binding-probe") -> dict[str, Any]:
     deadline = time.monotonic() + 10
     while True:
         result = subprocess.run(
@@ -160,7 +142,7 @@ def _run_scope(node: str, environment: dict[str, str], action: str, *extra: str)
                 "--cwd",
                 str(HOOK.parents[5]),
                 "--session-id",
-                "binding-probe",
+                session_id,
                 *extra,
             ],
             env=environment,
@@ -185,29 +167,6 @@ def _run_scope(node: str, environment: dict[str, str], action: str, *extra: str)
             return document
         assert time.monotonic() < deadline, document
         time.sleep(0.05)
-
-
-def _observe_binding_replies(app, binding_delay: float) -> list[tuple[str, dict[str, Any]]]:
-    binding_mutations: list[tuple[str, dict[str, Any]]] = []
-
-    @app.middleware("http")
-    async def observe_binding_response(request, call_next):
-        workspace_mutation = False
-        if (request.method, request.url.path) in {
-            ("PUT", "/v1/scope-bindings"),
-            ("POST", "/v1/scope-bindings/clear"),
-        }:
-            payload = await request.json()
-            workspace_mutation = payload["key"]["kind"] == "workspace"
-            if workspace_mutation:
-                binding_mutations.append((request.url.path, payload))
-        response = await call_next(request)
-        if workspace_mutation:
-            # Hold a real committed binding reply past the unchanged CLI deadline.
-            await asyncio.sleep(binding_delay)
-        return response
-
-    return binding_mutations
 
 
 def _wait_for_workspace_binding(
@@ -239,8 +198,11 @@ def _exercise_scope_bindings(
     slow_initial_prepare: bool,
     slow_initial_capture_receipt: bool,
     record,
+    *,
+    case_id: str,
 ) -> None:
-    binding = _run_scope(node, environment, "bind", "--scope-id", scope_id)
+    probe_session = f"binding-probe-{case_id}"
+    binding = _run_scope(node, environment, "bind", "--scope-id", scope_id, session_id=probe_session)
     if binding_delay:
         assert binding["status"] == "failed" and binding["binding"]["status"] == "unknown", binding
     if binding["status"] == "resolved":
@@ -251,9 +213,9 @@ def _exercise_scope_bindings(
     other = client.post(
         "/v1/scopes",
         json={
-            "title": "Session binding probe",
+            "title": f"Session binding probe {case_id}",
             "summary": "isolated",
-            "idempotency_key": "zcode-session-binding-probe",
+            "idempotency_key": f"zcode-session-binding-probe-{case_id}",
         },
     )
     other.raise_for_status()
@@ -261,17 +223,17 @@ def _exercise_scope_bindings(
     bound = client.put(
         "/v1/scope-bindings",
         json={
-            "key": {"integration": "zcode", "kind": "session", "external_id": "binding-probe"},
+            "key": {"integration": "zcode", "kind": "session", "external_id": probe_session},
             "scope_id": session_scope,
         },
     )
     bound.raise_for_status()
-    assert _run_scope(node, environment, "resolve")["scope_id"] == session_scope
+    assert _run_scope(node, environment, "resolve", session_id=probe_session)["scope_id"] == session_scope
     probe = _invoke_hook(
         node=node,
         base_url=str(client.base_url),
         scope_id=None,
-        session_id="binding-probe",
+        session_id=probe_session,
         turn_id="probe-1",
         prompt="Scope binding synthetic probe.",
         record=record,
@@ -289,7 +251,7 @@ def _exercise_scope_bindings(
                 "--cwd",
                 str(HOOK.parents[5]),
                 "--session-id",
-                "binding-probe",
+                probe_session,
             ],
             env=environment,
             text=True,
@@ -318,7 +280,7 @@ def _exercise_scope_bindings(
         else:
             assert stages["capture"]["state"] == "accepted"
             assert stages["capture"]["source_position"] == probe_sources.json()["items"][0]["position"]
-    unbinding = _run_scope(node, environment, "unbind")
+    unbinding = _run_scope(node, environment, "unbind", session_id=probe_session)
     if binding_delay:
         assert unbinding["status"] == "failed" and unbinding["binding"]["status"] == "unknown", unbinding
     if unbinding["status"] == "resolved":
@@ -353,109 +315,101 @@ def _wait_for_processed_memory(client: httpx.Client, scope_id: str, text: str) -
     pytest.fail("The original flush must commit the captured source")
 
 
-def _delay_first_capture_response():
-    delayed = False
+class _MutableZCodeFaults:
+    def __init__(self) -> None:
+        self.pipeline = DeterministicSourcePipeline(0)
+        self.record: Any = lambda *_args, **_kwargs: None
+        self.reset()
 
-    async def middleware(request, call_next):
-        nonlocal delayed
-        response = await call_next(request)
-        if request.url.path == "/v1/sources/content" and not delayed:
-            # The source commits before this delay. The Hook must report an
-            # unknown receipt, and the caller must verify the committed source.
-            delayed = True
-            await asyncio.sleep(SLOW_HOOK_RESPONSE_SECONDS)
-        return response
-
-    return middleware
-
-
-class _HookBoundaryFaults:
-    def __init__(
-        self, slow_flush_receipt: bool, slow_initial_prepare: bool = False, slow_initial_capture_receipt: bool = False
+    def reset(
+        self,
+        *,
+        processing_delay: float = 0,
+        binding_delay: float = 0,
+        slow_flush_receipt: bool = False,
+        slow_initial_prepare: bool = False,
+        slow_initial_capture_receipt: bool = False,
+        delay_first_capture: bool = False,
+        record: Any = None,
     ) -> None:
+        self.pipeline.delay = processing_delay
+        self.binding_delay = binding_delay
+        self.binding_mutations: list[tuple[str, dict[str, Any]]] = []
         self.slow_flush_receipt = slow_flush_receipt
         self.slow_initial_prepare = slow_initial_prepare
         self.slow_initial_capture_receipt = slow_initial_capture_receipt
+        self.delay_first_capture = delay_first_capture
         self.delay_retry_resolution = False
         self.flush_requests = 0
         self.capture_requests = 0
+        if record is not None:
+            self.record = record
 
     async def __call__(self, request, call_next):
+        operation = {
+            "/v1/scope-bindings/resolve": "scope_resolve",
+            "/v1/context/prepare": "prepare",
+            "/v1/sources/content": "capture",
+            "/v1/memory/flush": "flush",
+        }.get(request.url.path)
+        if operation:
+            self.record("http_start", operation=operation)
+        workspace_mutation = False
+        if (request.method, request.url.path) in {
+            ("PUT", "/v1/scope-bindings"),
+            ("POST", "/v1/scope-bindings/clear"),
+        }:
+            payload = await request.json()
+            workspace_mutation = payload["key"]["kind"] == "workspace"
+            if workspace_mutation:
+                self.binding_mutations.append((request.url.path, payload))
         delay_prepare = self.slow_initial_prepare and request.url.path == "/v1/context/prepare"
         if delay_prepare:
             self.slow_initial_prepare = False
         is_capture = request.url.path == "/v1/sources/content"
-        delay_capture = self.slow_initial_capture_receipt and is_capture
+        delay_capture_receipt = self.slow_initial_capture_receipt and is_capture
+        delay_first_capture = self.delay_first_capture and is_capture
         if is_capture:
             self.capture_requests += 1
-        if delay_capture:
+        if delay_capture_receipt:
             self.slow_initial_capture_receipt = False
+        if delay_first_capture:
+            self.delay_first_capture = False
         is_flush = request.url.path == "/v1/memory/flush"
         if is_flush:
             self.flush_requests += 1
         if self.delay_retry_resolution and request.url.path == "/v1/scope-bindings/resolve":
             await asyncio.sleep(1.2)
         response = await call_next(request)
+        if operation:
+            self.record("http_headers", operation=operation, status=response.status_code)
+        if workspace_mutation and self.binding_delay:
+            await asyncio.sleep(self.binding_delay)
         if delay_prepare:
             await asyncio.sleep(SLOW_HOOK_RESPONSE_SECONDS)
-        if delay_capture:
-            # Real capture commits before its receipt exceeds the shared budget
-            # left after the first prepare reaches its 3-second request limit.
+        if delay_capture_receipt:
             await asyncio.sleep(1.2)
+        if delay_first_capture:
+            await asyncio.sleep(SLOW_HOOK_RESPONSE_SECONDS)
         if is_flush and self.slow_flush_receipt:
-            # The real Server commits before the response exceeds Stop's 800 ms budget.
             await asyncio.sleep(1.2)
         return response
 
 
-@pytest.mark.parametrize(
-    (
-        "processing_delay",
-        "binding_delay",
-        "slow_flush_receipt",
-        "slow_retry_resolution",
-        "slow_initial_prepare",
-        "slow_initial_capture_receipt",
-    ),
-    [
-        (0, 0, False, False, False, False),
-        (0, 0, True, False, False, False),
-        (0, 0, True, True, False, False),
-        (0, 0, False, False, True, False),
-        (0, 0, False, False, True, True),
-        (1.2, 0, False, False, False, False),
-        (0, SLOW_HOOK_RESPONSE_SECONDS, False, False, False, False),
-    ],
-)
-def test_zcode_source_is_processed_and_recalled_in_a_new_session(
-    tmp_path: Path,
-    monkeypatch,
-    processing_delay,
-    binding_delay,
-    slow_flush_receipt,
-    slow_retry_resolution,
-    slow_initial_prepare,
-    slow_initial_capture_receipt,
-    hook_timeline,
-) -> None:
-    monkeypatch.setenv("ZCODE_PLUGIN_DATA", str(tmp_path / "plugin-data"))
+@pytest.fixture(scope="module")
+def _zcode_live_server(tmp_path_factory: pytest.TempPathFactory):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the ZCode Hook")
+    work = tmp_path_factory.mktemp("zcode-service-chain")
+    faults = _MutableZCodeFaults()
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'zcode.db'}"), mcp=McpConfig(enabled=False)
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{work / 'zcode.db'}"), mcp=McpConfig(enabled=False)
         ),
-        candidate_pipeline=atomic_memory_pipeline(DeterministicSourcePipeline(processing_delay)),
+        candidate_pipeline=atomic_memory_pipeline(faults.pipeline),
     )
-    binding_mutations = _observe_binding_replies(app, binding_delay)
-    boundary = _HookBoundaryFaults(slow_flush_receipt, slow_initial_prepare, slow_initial_capture_receipt)
-    app.middleware("http")(boundary)
-
-    if not slow_initial_prepare:
-        app.middleware("http")(_delay_first_capture_response())
-    app.middleware("http")(_http_timing(hook_timeline))
-
+    app.middleware("http")(faults)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]
@@ -464,14 +418,70 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
     thread.start()
     try:
         wait_for_server_startup(server, thread)
-        base_url = f"http://127.0.0.1:{port}"
+        yield node, f"http://127.0.0.1:{port}", faults
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        listener.close()
+
+
+@pytest.mark.parametrize(
+    (
+        "case_id",
+        "processing_delay",
+        "binding_delay",
+        "slow_flush_receipt",
+        "slow_retry_resolution",
+        "slow_initial_prepare",
+        "slow_initial_capture_receipt",
+        "exercise_bindings",
+        "delay_first_capture",
+    ),
+    [
+        ("baseline", 0, 0, False, False, False, False, True, True),
+        ("slow-flush", 0, 0, True, False, False, False, False, False),
+        ("slow-flush-retry", 0, 0, True, True, False, False, False, False),
+        ("slow-prepare", 0, 0, False, False, True, False, True, False),
+        ("slow-prepare-capture", 0, 0, False, False, True, True, True, False),
+        ("slow-processing", 1.2, 0, False, False, False, False, False, False),
+        ("slow-binding", 0, SLOW_HOOK_RESPONSE_SECONDS, False, False, False, False, True, False),
+    ],
+)
+def test_zcode_source_is_processed_and_recalled_in_a_new_session(
+    tmp_path: Path,
+    monkeypatch,
+    _zcode_live_server,
+    case_id,
+    processing_delay,
+    binding_delay,
+    slow_flush_receipt,
+    slow_retry_resolution,
+    slow_initial_prepare,
+    slow_initial_capture_receipt,
+    exercise_bindings,
+    delay_first_capture,
+    hook_timeline,
+) -> None:
+    monkeypatch.setenv("ZCODE_PLUGIN_DATA", str(tmp_path / "plugin-data"))
+    node, base_url, boundary = _zcode_live_server
+    boundary.reset(
+        processing_delay=processing_delay,
+        binding_delay=binding_delay,
+        slow_flush_receipt=slow_flush_receipt,
+        slow_initial_prepare=slow_initial_prepare,
+        slow_initial_capture_receipt=slow_initial_capture_receipt,
+        delay_first_capture=delay_first_capture,
+        record=hook_timeline,
+    )
+    try:
         with httpx.Client(base_url=base_url, timeout=10) as client:
             created = client.post(
                 "/v1/scopes",
                 json={
-                    "title": "ZCode source acceptance",
+                    "title": f"ZCode source acceptance {case_id}",
                     "summary": "Isolated Hook and Server chain",
-                    "idempotency_key": "zcode-source-acceptance",
+                    "idempotency_key": f"zcode-source-acceptance-{case_id}",
                 },
             )
             created.raise_for_status()
@@ -481,26 +491,30 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
             environment.pop("ZCODE_SESSION_ID", None)
             environment["POWERCONTEXT_ZCODE_SERVER_URL"] = base_url
 
-            _exercise_scope_bindings(
-                client,
-                node,
-                environment,
-                scope_id,
-                binding_mutations,
-                binding_delay,
-                slow_initial_prepare,
-                slow_initial_capture_receipt,
-                hook_timeline,
-            )
-            assert boundary.capture_requests == 1, (
-                "An unknown capture receipt must never replay its write automatically"
-            )
+            if exercise_bindings:
+                _exercise_scope_bindings(
+                    client,
+                    node,
+                    environment,
+                    scope_id,
+                    boundary.binding_mutations,
+                    binding_delay,
+                    slow_initial_prepare,
+                    slow_initial_capture_receipt,
+                    hook_timeline,
+                    case_id=case_id,
+                )
+                assert boundary.capture_requests == 1, (
+                    "An unknown capture receipt must never replay its write automatically"
+                )
 
+            old_session = f"old-session-{case_id}"
+            new_session = f"new-session-{case_id}"
             first = _invoke_hook(
                 node=node,
                 base_url=base_url,
                 scope_id=scope_id,
-                session_id="old-session",
+                session_id=old_session,
                 turn_id="turn-1",
                 prompt="The staging deployment color is teal-731.",
                 record=hook_timeline,
@@ -513,7 +527,7 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
             stop_input = json.dumps({
                 "hookEventName": "Stop",
                 "cwd": str(HOOK.parents[5]),
-                "sessionId": "old-session",
+                "sessionId": old_session,
                 "stopHookActive": False,
             })
             stop_environment = {
@@ -539,7 +553,7 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
                     "--cwd",
                     str(HOOK.parents[5]),
                     "--session-id",
-                    "old-session",
+                    old_session,
                 ],
                 env={
                     **environment,
@@ -617,7 +631,7 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
                 node=node,
                 base_url=base_url,
                 scope_id=scope_id,
-                session_id="new-session",
+                session_id=new_session,
                 turn_id="turn-1",
                 prompt="What is the staging deployment color?",
                 record=hook_timeline,
@@ -630,7 +644,7 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
                     "--cwd",
                     str(HOOK.parents[5]),
                     "--session-id",
-                    "new-session",
+                    new_session,
                 ],
                 env={**environment, "POWERCONTEXT_ZCODE_SCOPE_ID": scope_id},
                 text=True,
@@ -651,7 +665,7 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
                 node=node,
                 base_url=base_url,
                 scope_id=scope_id,
-                session_id="old-session",
+                session_id=old_session,
                 turn_id="turn-1",
                 prompt="The staging deployment color is teal-731.",
                 record=hook_timeline,
@@ -660,8 +674,4 @@ def test_zcode_source_is_processed_and_recalled_in_a_new_session(
             sources.raise_for_status()
             assert len(sources.json()["items"]) == 2
     finally:
-        server.should_exit = True
-        thread.join(timeout=10)
         hook_timeline("test_end")
-        assert not thread.is_alive()
-        listener.close()

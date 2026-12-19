@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
@@ -54,6 +55,7 @@ def _unused_port() -> int:
 
 class _LiveProviderState:
     def __init__(self) -> None:
+        self.lock = threading.Lock()
         self.generation_key = "sk-live-generation"
         self.embedding_key = "sk-live-embedding"
         self.chat_models = {"qwen-plus", "qwen-max"}
@@ -129,12 +131,14 @@ class _LiveProviderHandler(BaseHTTPRequestHandler):
         if model not in self.state.chat_models:
             self._send_json(404, {"error": {"message": "unknown model"}})
             return
-        self.state.chat_calls.append({"model": model, "payload": payload})
+        with self.state.lock:
+            self.state.chat_calls.append({"model": model, "payload": payload})
+            call_count = len(self.state.chat_calls)
         message, finish_reason = self._build_chat_choice(payload)
         self._send_json(
             200,
             {
-                "id": f"chatcmpl-{len(self.state.chat_calls)}",
+                "id": f"chatcmpl-{call_count}",
                 "object": "chat.completion",
                 "created": 1,
                 "model": model,
@@ -151,7 +155,8 @@ class _LiveProviderHandler(BaseHTTPRequestHandler):
         if model not in self.state.embedding_models:
             self._send_json(404, {"error": {"message": "unknown embedding model"}})
             return
-        self.state.embedding_calls.append({"model": model, "payload": payload})
+        with self.state.lock:
+            self.state.embedding_calls.append({"model": model, "payload": payload})
         dim = self.state.embedding_models[model]
         raw_input = payload.get("input", [""])
         inputs = [raw_input] if isinstance(raw_input, str) else list(raw_input)
@@ -255,7 +260,7 @@ class _RealServerAdapter(FakeAdapter):
                         return
                 except httpx.TransportError:
                     pass
-                time.sleep(0.1)
+                time.sleep(0.05)
         self._terminate_process()
         reason = f"Server failed readiness timeout (30.0s):\n{self._log_tail()}"
         raise ServiceError(reason)
@@ -376,253 +381,260 @@ def test_real_server_model_persistence_generation_embedding_and_migration_gate(
     provider_state = _LiveProviderState()
     provider_server, provider_url = _start_live_provider(provider_state)
 
-    # Workspace A: Model-free live Server -> Basic Memory works -> #2618 offline migration gate preserves state.
-    modelfree_target, modelfree_adapter, modelfree_ops, _modelfree_data, _env_a, modelfree_url = _build_live_workspace(
-        tmp_path, "live-modelfree", _unused_port()
-    )
-    # Workspace B: Fresh uninitialized DB configured with generation -> online model updates -> failure rollback -> readback.
-    gen_target, gen_adapter, gen_ops, gen_data, _env_b, gen_url = _build_live_workspace(
-        tmp_path, "live-generation", _unused_port(), start_immediately=False
-    )
-    # Workspace C: Fresh uninitialized DB configured independently with embedding ONLY -> real vector search -> readback.
-    emb_target, emb_adapter, emb_ops, emb_data, _env_c, emb_url = _build_live_workspace(
-        tmp_path, "live-embedding", _unused_port(), start_immediately=False
-    )
+    def run_workspace_a() -> None:
+        modelfree_target, modelfree_adapter, modelfree_ops, _modelfree_data, _env_a, modelfree_url = (
+            _build_live_workspace(tmp_path, "live-modelfree", _unused_port())
+        )
+        try:
+            with httpx.Client(base_url=modelfree_url, trust_env=False, timeout=15.0) as client:
+                caps = client.get("/v1/capabilities").json()
+                assert caps["memory_extraction"] is False
+                assert set(caps["search_modes"]) == {"auto", "fts"}
+
+                scope_a = client.get("/v1/scopes/default").json()["scope_id"]
+                seeded = client.post(
+                    f"/v1/scopes/{scope_a}/artifacts",
+                    json={
+                        "family": "atomic-memory",
+                        "content": {"kind": "fact", "text": "Basic SQLite memory works without a model."},
+                    },
+                )
+                assert seeded.status_code == 201, seeded.text
+                fts_hit = client.post(
+                    f"/v1/scopes/{scope_a}/artifacts/atomic-memory/search",
+                    json={"query": "Basic SQLite memory", "mode": "text"},
+                )
+                assert fts_hit.status_code == 200 and fts_hit.json()["results"]
+
+            assert modelfree_adapter.definition is not None and modelfree_adapter.definition.env_file is not None
+            working_modelfree_env = read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content
+            mig_blocked = modelfree_ops.handle(
+                _request(
+                    "preflight",
+                    operation="config_apply",
+                    options={
+                        "generation_model": "qwen-plus",
+                        "generation_base_url": provider_url,
+                        "generation_protocol": "openai_chat",
+                    },
+                )
+            )
+            assert mig_blocked.get("outcome") == "rejected" and (mig_blocked.get("error") or {}).get("code") == (
+                "database_processing_migration_required"
+            ), _step_failure("migration-gate", mig_blocked, modelfree_adapter)
+            assert read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content == working_modelfree_env
+            with httpx.Client(base_url=modelfree_url, trust_env=False, timeout=15.0) as client:
+                still_works = client.post(
+                    f"/v1/scopes/{scope_a}/artifacts/atomic-memory/search",
+                    json={"query": "Basic SQLite", "mode": "text"},
+                )
+                assert still_works.status_code == 200 and len(still_works.json()["results"]) == 1
+            del modelfree_target
+        finally:
+            modelfree_adapter._terminate_process()
+
+    def run_workspace_b() -> None:
+        gen_target, gen_adapter, gen_ops, gen_data, _env_b, gen_url = _build_live_workspace(
+            tmp_path, "live-generation", _unused_port(), start_immediately=False
+        )
+        try:
+            gen_check = gen_ops.handle(
+                _request(
+                    "model_check",
+                    capability="generation",
+                    protocol="openai_chat",
+                    endpoint=provider_url,
+                    model="qwen-plus",
+                    secrets={"api_key": provider_state.generation_key},
+                )
+            )
+            assert gen_check["outcome"] == "succeeded" and gen_check["model_check"]["model_validated"] is True, (
+                _step_failure("model-check-gen-b", gen_check, gen_adapter)
+            )
+            gen_plan = _plan_step(
+                gen_ops,
+                gen_adapter,
+                "config_apply",
+                generation_model="qwen-plus",
+                generation_base_url=provider_url,
+                generation_protocol="openai_chat",
+                restart=True,
+            )
+            gen_apply = gen_ops.handle({
+                **_apply_request(gen_plan, "apply-gen-b"),
+                "secrets": {"generation_api_key": provider_state.generation_key},
+            })
+            assert gen_apply["outcome"] == "succeeded", _step_failure("apply-gen-b", gen_apply, gen_adapter)
+            gen_start = gen_ops.handle(_apply_request(_plan_step(gen_ops, gen_adapter, "start"), "start-gen-b"))
+            assert gen_start["outcome"] == "succeeded", _step_failure("start-gen-b", gen_start, gen_adapter)
+
+            with httpx.Client(base_url=gen_url, trust_env=False, timeout=15.0) as client:
+                assert client.get("/v1/capabilities").json()["memory_extraction"] is True
+                scope_b = client.get("/v1/scopes/default").json()["scope_id"]
+                note = client.post(
+                    "/v1/sources/content",
+                    json={"scope_id": scope_b, "source_id": "note-gen-1", "content": "Workspace B uses qwen-plus."},
+                )
+                assert note.is_success, note.text
+                flushed = client.post("/v1/memory/flush", json={"scope_id": scope_b})
+                assert flushed.status_code == 200, (flushed.text, provider_state.chat_calls)
+            assert any(call["model"] == "qwen-plus" for call in provider_state.chat_calls)
+
+            # Online switch to qwen-max using stored env credential on the running Server.
+            switch_plan = _plan_step(
+                gen_ops,
+                gen_adapter,
+                "config_apply",
+                retry_admission=True,
+                generation_model="qwen-max",
+                generation_base_url=provider_url,
+                generation_protocol="openai_chat",
+                generation_use_env_credential=True,
+                restart=True,
+            )
+            gen_switch = gen_ops.handle(_apply_request(switch_plan, "switch-gen-max"))
+            assert gen_switch["outcome"] == "succeeded", _step_failure("switch-gen-max", gen_switch, gen_adapter)
+            with httpx.Client(base_url=gen_url, trust_env=False, timeout=15.0) as client:
+                note2 = client.post(
+                    "/v1/sources/content",
+                    json={"scope_id": scope_b, "source_id": "note-gen-2", "content": "Workspace B upgraded to qwen-max."},
+                )
+                assert note2.is_success, note2.text
+                assert client.post("/v1/memory/flush", json={"scope_id": scope_b}).status_code == 200
+            assert any(call["model"] == "qwen-max" for call in provider_state.chat_calls)
+
+            # Failed check + reopened Ops readback preserve qwen-max as effective setting.
+            bad_check = gen_ops.handle(
+                _request(
+                    "model_check",
+                    capability="generation",
+                    protocol="openai_chat",
+                    endpoint=provider_url,
+                    model="missing-model",
+                    secrets={"api_key": provider_state.generation_key},
+                )
+            )
+            assert bad_check.get("outcome") == "rejected" and (bad_check.get("error") or {}).get("code") == (
+                "model_unsupported"
+            ), _step_failure("model-check-gen-invalid", bad_check, gen_adapter)
+            gen_reopened = _reopen_ops(gen_data.parent, gen_target, gen_adapter).handle(_request("model_status"))
+            assert gen_reopened.get("outcome") == "succeeded", _step_failure(
+                "model-status-gen-reopened", gen_reopened, gen_adapter
+            )
+            assert gen_reopened["models"]["generation"]["configured"] is True
+            assert gen_reopened["models"]["generation"]["model"] == "qwen-max"
+            assert gen_reopened["models"]["embedding"]["configured"] is False
+        finally:
+            gen_adapter._terminate_process()
+
+    def run_workspace_c() -> None:
+        emb_target, emb_adapter, emb_ops, emb_data, _env_c, emb_url = _build_live_workspace(
+            tmp_path, "live-embedding", _unused_port(), start_immediately=False
+        )
+        try:
+            emb_check = emb_ops.handle(
+                _request(
+                    "model_check",
+                    capability="embedding",
+                    protocol="openai_chat",
+                    endpoint=provider_url,
+                    model="text-embedding-3-small",
+                    secrets={"api_key": provider_state.embedding_key},
+                )
+            )
+            assert emb_check["outcome"] == "succeeded" and emb_check["model_check"]["detected_dimension"] == 4, (
+                _step_failure("model-check-emb-c", emb_check, emb_adapter)
+            )
+            emb_plan = _plan_step(
+                emb_ops,
+                emb_adapter,
+                "config_apply",
+                embedding_model="text-embedding-3-small",
+                embedding_base_url=provider_url,
+                embedding_protocol="openai_chat",
+                embedding_profile_id="custom-embedding",
+                embedding_dimension=4,
+                restart=True,
+            )
+            emb_apply = emb_ops.handle({
+                **_apply_request(emb_plan, "apply-emb-c"),
+                "secrets": {"embedding_api_key": provider_state.embedding_key},
+            })
+            assert emb_apply["outcome"] == "succeeded", _step_failure("apply-emb-c", emb_apply, emb_adapter)
+            emb_start = emb_ops.handle(_apply_request(_plan_step(emb_ops, emb_adapter, "start"), "start-emb-c"))
+            assert emb_start["outcome"] == "succeeded", _step_failure("start-emb-c", emb_start, emb_adapter)
+
+            with httpx.Client(base_url=emb_url, trust_env=False, timeout=15.0) as client:
+                caps_c = client.get("/v1/capabilities").json()
+                assert caps_c["memory_extraction"] is False
+                assert "vector" in caps_c["search_modes"]
+                scope_c = client.get("/v1/scopes/default").json()["scope_id"]
+                stored = client.post(
+                    f"/v1/scopes/{scope_c}/artifacts",
+                    json={
+                        "family": "atomic-memory",
+                        "content": {"kind": "fact", "text": "Embedding vectors persisted cleanly."},
+                    },
+                )
+                assert stored.status_code == 201, stored.text
+                vec_hits = client.post(
+                    f"/v1/scopes/{scope_c}/artifacts/atomic-memory/search",
+                    json={"query": "Embedding vectors persisted", "mode": "vector"},
+                )
+                assert vec_hits.status_code == 200 and vec_hits.json()["results"], vec_hits.text
+            assert any(call["model"] == "text-embedding-3-small" for call in provider_state.embedding_calls)
+
+            # Incompatible vector profile change on existing SQLite storage is rejected before mutating .env.
+            emb_stop = emb_ops.handle(_apply_request(_plan_step(emb_ops, emb_adapter, "stop"), "stop-emb-c"))
+            assert emb_stop["outcome"] == "succeeded", _step_failure("stop-emb-c", emb_stop, emb_adapter)
+            provider_state.embedding_key = "rotated-test-fixture"
+            rotation = _plan_step(
+                emb_ops,
+                emb_adapter,
+                "config_apply",
+                embedding_model="text-embedding-3-small",
+                embedding_base_url=provider_url,
+                embedding_protocol="openai_chat",
+                embedding_dimension=4,
+            )
+            rotated = emb_ops.handle({
+                **_apply_request(rotation, "rotate-emb-c"),
+                "secrets": {"embedding_api_key": provider_state.embedding_key},
+            })
+            assert rotated["outcome"] == "succeeded", _step_failure("rotate-emb-c", rotated, emb_adapter)
+            emb_mismatch = emb_ops.handle(
+                _request(
+                    "preflight",
+                    operation="config_apply",
+                    options={
+                        "embedding_model": "text-embedding-3-large",
+                        "embedding_base_url": provider_url,
+                        "embedding_protocol": "openai_chat",
+                        "embedding_dimension": 8,
+                    },
+                )
+            )
+            assert emb_mismatch.get("outcome") == "rejected" and (emb_mismatch.get("error") or {}).get("code") == (
+                "database_configuration_mismatch"
+            ), _step_failure("embedding-profile-mismatch", emb_mismatch, emb_adapter)
+
+            emb_reopened = _reopen_ops(emb_data.parent, emb_target, emb_adapter).handle(_request("model_status"))
+            assert emb_reopened.get("outcome") == "succeeded", _step_failure(
+                "model-status-emb-reopened", emb_reopened, emb_adapter
+            )
+            assert emb_reopened["models"]["generation"]["configured"] is False
+            assert emb_reopened["models"]["embedding"]["configured"] is True
+            assert emb_reopened["models"]["embedding"]["model"] == "text-embedding-3-small"
+            assert emb_reopened["models"]["embedding"]["dimension"] == 4
+            assert emb_reopened["models"]["embedding"]["profile_id"] == "custom-embedding"
+        finally:
+            emb_adapter._terminate_process()
 
     try:
-        # --- Workspace A (AC 3): Basic Memory without model + #2618 on model-free DB with Memories ---
-        with httpx.Client(base_url=modelfree_url, trust_env=False, timeout=15.0) as client:
-            caps = client.get("/v1/capabilities").json()
-            assert caps["memory_extraction"] is False
-            assert set(caps["search_modes"]) == {"auto", "fts"}
-
-            scope_a = client.get("/v1/scopes/default").json()["scope_id"]
-            seeded = client.post(
-                f"/v1/scopes/{scope_a}/artifacts",
-                json={
-                    "family": "atomic-memory",
-                    "content": {"kind": "fact", "text": "Basic SQLite memory works without a model."},
-                },
-            )
-            assert seeded.status_code == 201, seeded.text
-            fts_hit = client.post(
-                f"/v1/scopes/{scope_a}/artifacts/atomic-memory/search",
-                json={"query": "Basic SQLite memory", "mode": "text"},
-            )
-            assert fts_hit.status_code == 200 and fts_hit.json()["results"]
-
-        assert modelfree_adapter.definition is not None and modelfree_adapter.definition.env_file is not None
-        working_modelfree_env = read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content
-        mig_blocked = modelfree_ops.handle(
-            _request(
-                "preflight",
-                operation="config_apply",
-                options={
-                    "generation_model": "qwen-plus",
-                    "generation_base_url": provider_url,
-                    "generation_protocol": "openai_chat",
-                },
-            )
-        )
-        assert mig_blocked.get("outcome") == "rejected" and (mig_blocked.get("error") or {}).get("code") == (
-            "database_processing_migration_required"
-        ), _step_failure("migration-gate", mig_blocked, modelfree_adapter)
-        assert read_protected_file(Path(modelfree_adapter.definition.env_file.path)).content == working_modelfree_env
-        with httpx.Client(base_url=modelfree_url, trust_env=False, timeout=15.0) as client:
-            still_works = client.post(
-                f"/v1/scopes/{scope_a}/artifacts/atomic-memory/search",
-                json={"query": "Basic SQLite", "mode": "text"},
-            )
-            assert still_works.status_code == 200 and len(still_works.json()["results"]) == 1
-
-        # --- Workspace B (AC 1 & AC 2 - Generation): verify -> apply -> start -> real generation request -> update -> readback ---
-        gen_check = gen_ops.handle(
-            _request(
-                "model_check",
-                capability="generation",
-                protocol="openai_chat",
-                endpoint=provider_url,
-                model="qwen-plus",
-                secrets={"api_key": provider_state.generation_key},
-            )
-        )
-        assert gen_check["outcome"] == "succeeded" and gen_check["model_check"]["model_validated"] is True, (
-            _step_failure("model-check-gen-b", gen_check, gen_adapter)
-        )
-        gen_plan = _plan_step(
-            gen_ops,
-            gen_adapter,
-            "config_apply",
-            generation_model="qwen-plus",
-            generation_base_url=provider_url,
-            generation_protocol="openai_chat",
-            restart=True,
-        )
-        gen_apply = gen_ops.handle({
-            **_apply_request(gen_plan, "apply-gen-b"),
-            "secrets": {"generation_api_key": provider_state.generation_key},
-        })
-        assert gen_apply["outcome"] == "succeeded", _step_failure("apply-gen-b", gen_apply, gen_adapter)
-        gen_start = gen_ops.handle(_apply_request(_plan_step(gen_ops, gen_adapter, "start"), "start-gen-b"))
-        assert gen_start["outcome"] == "succeeded", _step_failure("start-gen-b", gen_start, gen_adapter)
-
-        with httpx.Client(base_url=gen_url, trust_env=False, timeout=15.0) as client:
-            assert client.get("/v1/capabilities").json()["memory_extraction"] is True
-            scope_b = client.get("/v1/scopes/default").json()["scope_id"]
-            note = client.post(
-                "/v1/sources/content",
-                json={"scope_id": scope_b, "source_id": "note-gen-1", "content": "Workspace B uses qwen-plus."},
-            )
-            assert note.is_success, note.text
-            flushed = client.post("/v1/memory/flush", json={"scope_id": scope_b})
-            assert flushed.status_code == 200, (flushed.text, provider_state.chat_calls)
-        assert any(call["model"] == "qwen-plus" for call in provider_state.chat_calls)
-
-        # Online switch to qwen-max using stored env credential on the running Server.
-        switch_plan = _plan_step(
-            gen_ops,
-            gen_adapter,
-            "config_apply",
-            retry_admission=True,
-            generation_model="qwen-max",
-            generation_base_url=provider_url,
-            generation_protocol="openai_chat",
-            generation_use_env_credential=True,
-            restart=True,
-        )
-        gen_switch = gen_ops.handle(_apply_request(switch_plan, "switch-gen-max"))
-        assert gen_switch["outcome"] == "succeeded", _step_failure("switch-gen-max", gen_switch, gen_adapter)
-        with httpx.Client(base_url=gen_url, trust_env=False, timeout=15.0) as client:
-            note2 = client.post(
-                "/v1/sources/content",
-                json={"scope_id": scope_b, "source_id": "note-gen-2", "content": "Workspace B upgraded to qwen-max."},
-            )
-            assert note2.is_success, note2.text
-            assert client.post("/v1/memory/flush", json={"scope_id": scope_b}).status_code == 200
-        assert any(call["model"] == "qwen-max" for call in provider_state.chat_calls)
-
-        # Failed check + reopened Ops readback preserve qwen-max as effective setting.
-        bad_check = gen_ops.handle(
-            _request(
-                "model_check",
-                capability="generation",
-                protocol="openai_chat",
-                endpoint=provider_url,
-                model="missing-model",
-                secrets={"api_key": provider_state.generation_key},
-            )
-        )
-        assert bad_check.get("outcome") == "rejected" and (bad_check.get("error") or {}).get("code") == (
-            "model_unsupported"
-        ), _step_failure("model-check-gen-invalid", bad_check, gen_adapter)
-        gen_reopened = _reopen_ops(gen_data.parent, gen_target, gen_adapter).handle(_request("model_status"))
-        assert gen_reopened.get("outcome") == "succeeded", _step_failure(
-            "model-status-gen-reopened", gen_reopened, gen_adapter
-        )
-        assert gen_reopened["models"]["generation"]["configured"] is True
-        assert gen_reopened["models"]["generation"]["model"] == "qwen-max"
-        assert gen_reopened["models"]["embedding"]["configured"] is False
-
-        # --- Workspace C (AC 1 & AC 2 - Independent Embedding): configure -> start -> real vector search -> readback ---
-        emb_check = emb_ops.handle(
-            _request(
-                "model_check",
-                capability="embedding",
-                protocol="openai_chat",
-                endpoint=provider_url,
-                model="text-embedding-3-small",
-                secrets={"api_key": provider_state.embedding_key},
-            )
-        )
-        assert emb_check["outcome"] == "succeeded" and emb_check["model_check"]["detected_dimension"] == 4, (
-            _step_failure("model-check-emb-c", emb_check, emb_adapter)
-        )
-        emb_plan = _plan_step(
-            emb_ops,
-            emb_adapter,
-            "config_apply",
-            embedding_model="text-embedding-3-small",
-            embedding_base_url=provider_url,
-            embedding_protocol="openai_chat",
-            embedding_profile_id="custom-embedding",
-            embedding_dimension=4,
-            restart=True,
-        )
-        emb_apply = emb_ops.handle({
-            **_apply_request(emb_plan, "apply-emb-c"),
-            "secrets": {"embedding_api_key": provider_state.embedding_key},
-        })
-        assert emb_apply["outcome"] == "succeeded", _step_failure("apply-emb-c", emb_apply, emb_adapter)
-        emb_start = emb_ops.handle(_apply_request(_plan_step(emb_ops, emb_adapter, "start"), "start-emb-c"))
-        assert emb_start["outcome"] == "succeeded", _step_failure("start-emb-c", emb_start, emb_adapter)
-
-        with httpx.Client(base_url=emb_url, trust_env=False, timeout=15.0) as client:
-            caps_c = client.get("/v1/capabilities").json()
-            assert caps_c["memory_extraction"] is False
-            assert "vector" in caps_c["search_modes"]
-            scope_c = client.get("/v1/scopes/default").json()["scope_id"]
-            stored = client.post(
-                f"/v1/scopes/{scope_c}/artifacts",
-                json={
-                    "family": "atomic-memory",
-                    "content": {"kind": "fact", "text": "Embedding vectors persisted cleanly."},
-                },
-            )
-            assert stored.status_code == 201, stored.text
-            vec_hits = client.post(
-                f"/v1/scopes/{scope_c}/artifacts/atomic-memory/search",
-                json={"query": "Embedding vectors persisted", "mode": "vector"},
-            )
-            assert vec_hits.status_code == 200 and vec_hits.json()["results"], vec_hits.text
-        assert any(call["model"] == "text-embedding-3-small" for call in provider_state.embedding_calls)
-
-        # Incompatible vector profile change on existing SQLite storage is rejected before mutating .env.
-        emb_stop = emb_ops.handle(_apply_request(_plan_step(emb_ops, emb_adapter, "stop"), "stop-emb-c"))
-        assert emb_stop["outcome"] == "succeeded", _step_failure("stop-emb-c", emb_stop, emb_adapter)
-        provider_state.embedding_key = "rotated-test-fixture"
-        rotation = _plan_step(
-            emb_ops,
-            emb_adapter,
-            "config_apply",
-            embedding_model="text-embedding-3-small",
-            embedding_base_url=provider_url,
-            embedding_protocol="openai_chat",
-            embedding_dimension=4,
-        )
-        rotated = emb_ops.handle({
-            **_apply_request(rotation, "rotate-emb-c"),
-            "secrets": {"embedding_api_key": provider_state.embedding_key},
-        })
-        assert rotated["outcome"] == "succeeded", _step_failure("rotate-emb-c", rotated, emb_adapter)
-        emb_mismatch = emb_ops.handle(
-            _request(
-                "preflight",
-                operation="config_apply",
-                options={
-                    "embedding_model": "text-embedding-3-large",
-                    "embedding_base_url": provider_url,
-                    "embedding_protocol": "openai_chat",
-                    "embedding_dimension": 8,
-                },
-            )
-        )
-        assert emb_mismatch.get("outcome") == "rejected" and (emb_mismatch.get("error") or {}).get("code") == (
-            "database_configuration_mismatch"
-        ), _step_failure("embedding-profile-mismatch", emb_mismatch, emb_adapter)
-
-        emb_reopened = _reopen_ops(emb_data.parent, emb_target, emb_adapter).handle(_request("model_status"))
-        assert emb_reopened.get("outcome") == "succeeded", _step_failure(
-            "model-status-emb-reopened", emb_reopened, emb_adapter
-        )
-        assert emb_reopened["models"]["generation"]["configured"] is False
-        assert emb_reopened["models"]["embedding"]["configured"] is True
-        assert emb_reopened["models"]["embedding"]["model"] == "text-embedding-3-small"
-        assert emb_reopened["models"]["embedding"]["dimension"] == 4
-        assert emb_reopened["models"]["embedding"]["profile_id"] == "custom-embedding"
-        del modelfree_target
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(fn) for fn in (run_workspace_a, run_workspace_b, run_workspace_c)]
+            for future in futures:
+                future.result()
     finally:
-        modelfree_adapter._terminate_process()
-        gen_adapter._terminate_process()
-        emb_adapter._terminate_process()
         provider_server.shutdown()
         provider_server.server_close()
