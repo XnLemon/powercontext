@@ -21,8 +21,8 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -30,11 +30,135 @@ from typing import Any
 
 import pytest
 
+_RESOLUTION_PATH = "/v1/scope-bindings/resolve"
+_BOOTSTRAP_PATH = "/v1/context/bootstrap"
+_PREPARE_PATH = "/v1/context/prepare"
+_CAPTURE_PATH = "/v1/sources/content"
+_FLUSH_PATH = "/v1/memory/flush"
+
+
+def _prepared(content: str | None = "prepared context", *, status: str = "ready") -> dict[str, object]:
+    return {
+        "schema": "powercontext.prepared-context.v1",
+        "status": status,
+        "content": content,
+        "content_bytes": 0 if content is None else len(content.encode("utf-8")),
+    }
+
+
+def _json_response(status: int, payload: dict[str, object]) -> tuple[int, bytes]:
+    return status, json.dumps(payload).encode("utf-8")
+
+
+class _FastThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class _LoopbackPowerContext:
+    """Module-scoped loopback HTTP server with swappable per-test route behavior."""
+
+    def __init__(self) -> None:
+        self.routes: dict[str, Callable[[dict[str, Any], dict[str, str]], tuple[int | None, bytes]]] = {}
+        self.raw_handler: Callable[[BaseHTTPRequestHandler], None] | None = None
+        self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
+        self.reset()
+
+        owner = self
+
+        class _DispatchHandler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                if owner.raw_handler is not None:
+                    owner.raw_handler(self)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                headers = dict(self.headers.items())
+                owner.requests.append((self.command, self.path, headers, raw_body))
+                responder = owner.routes.get(self.path)
+                if responder is None:
+                    self._send(200, b'{"scope_id":"project:test"}')
+                    return
+                parsed = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                status, body = responder(parsed, headers)
+                if status is not None:
+                    self._send(status, body)
+
+            do_POST = _handle
+            do_PUT = _handle
+
+            def _send(self, response_status: int, content: bytes) -> None:
+                self.send_response(response_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(content)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        self._server = _FastThreadingHTTPServer(("127.0.0.1", 0), _DispatchHandler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def reset(self) -> None:
+        self.raw_handler = None
+        self.requests.clear()
+        self.routes = {
+            _RESOLUTION_PATH: lambda _body, _headers: _json_response(200, {"scope_id": "project:test"}),
+            _PREPARE_PATH: lambda _body, _headers: _json_response(200, _prepared()),
+            _CAPTURE_PATH: lambda _body, _headers: _json_response(200, {"position": 1}),
+            _FLUSH_PATH: lambda _body, _headers: _json_response(200, {"current_cursor": 1}),
+            _BOOTSTRAP_PATH: lambda _body, _headers: _json_response(
+                200,
+                {
+                    "schema": "powercontext.scope-bootstrap.v1",
+                    "status": "empty",
+                    "content": None,
+                    "content_bytes": 0,
+                },
+            ),
+        }
+
+    def set_scope(self, scope_id: str) -> None:
+        self.routes[_RESOLUTION_PATH] = lambda _body, _headers: _json_response(200, {"scope_id": scope_id})
+
+    def set_prepare(self, payload: dict[str, object], *, status: int = 200) -> None:
+        self.routes[_PREPARE_PATH] = lambda _body, _headers: _json_response(status, payload)
+
+    def json_requests(self, path: str) -> list[dict[str, Any]]:
+        return [json.loads(body.decode("utf-8")) for _, req_path, _, body in self.requests if req_path == path]
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._thread.join(timeout=1)
+        self._server.server_close()
+
+
+@pytest.fixture(scope="module")
+def _module_loopback() -> Generator[_LoopbackPowerContext, None, None]:
+    server = _LoopbackPowerContext()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def loopback(_module_loopback: _LoopbackPowerContext) -> _LoopbackPowerContext:
+    _module_loopback.reset()
+    return _module_loopback
+
 
 @contextmanager
 def _serve(handler: type[BaseHTTPRequestHandler]) -> Generator[str, None, None]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server = _FastThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"
@@ -42,6 +166,104 @@ def _serve(handler: type[BaseHTTPRequestHandler]) -> Generator[str, None, None]:
         server.shutdown()
         thread.join(timeout=1)
         server.server_close()
+
+
+def _codex_settings(module: ModuleType, server_url: str, **kwargs: Any) -> Any:
+    settings = module.CodexPluginSettings(**kwargs)
+    object.__setattr__(settings, "server_url", server_url)
+    return settings
+
+
+def _run_hook(
+    module: ModuleType,
+    payload: dict[str, object] | None,
+    settings: Any,
+    *,
+    stdin: io.TextIOBase | None = None,
+) -> tuple[str, str]:
+    output = io.StringIO()
+    errors = io.StringIO()
+    previous_stdin = sys.stdin
+    sys.stdin = io.StringIO(json.dumps(payload)) if stdin is None else stdin
+    try:
+        with redirect_stdout(output), redirect_stderr(errors):
+            assert module.main(settings) == 0
+    finally:
+        sys.stdin = previous_stdin
+    return output.getvalue(), errors.getvalue()
+
+
+def _failure_responder(
+    status: int | None,
+    body: bytes,
+    paths: list[str] | None = None,
+    *,
+    path: str = _RESOLUTION_PATH,
+    truncated: str | None = None,
+) -> Callable[[BaseHTTPRequestHandler], None]:
+    """Answer requests to path with one response, and resolve the Scope for every other request."""
+
+    def handle(handler: BaseHTTPRequestHandler) -> None:
+        if paths is not None:
+            paths.append(handler.path)
+        handler.rfile.read(int(handler.headers.get("Content-Length", "0")))
+        if handler.path != path:
+            content = b'{"scope_id":"scope:test"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(content)))
+            handler.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                handler.wfile.write(content)
+            return
+        if status is None:
+            return
+        if truncated is not None:
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            if truncated == "chunked":
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                handler.wfile.write(b"%x\r\n" % (len(body) + 32) + body)
+            else:
+                handler.send_header("Content-Length", str(len(body) + 32))
+                handler.end_headers()
+                handler.wfile.write(body)
+            return
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            handler.wfile.write(body)
+
+    return handle
+
+
+def _slow_error_responder(status: int, body: bytes) -> Callable[[BaseHTTPRequestHandler], None]:
+    def handle(handler: BaseHTTPRequestHandler) -> None:
+        handler.rfile.read(int(handler.headers.get("Content-Length", "0")))
+        if handler.path == _RESOLUTION_PATH and status == 422:
+            content = b'{"scope_id":"project:test"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(content)))
+            handler.end_headers()
+            handler.wfile.write(content)
+            return
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        for byte in body:
+            try:
+                handler.wfile.write(bytes((byte,)))
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            time.sleep(0.02)
+
+    return handle
 
 
 _RESOLUTION_FAILURES = [
@@ -85,135 +307,21 @@ _RESOLUTION_FAILURES = [
 ]
 
 
-_RESOLUTION_PATH = "/v1/scope-bindings/resolve"
-_BOOTSTRAP_PATH = "/v1/context/bootstrap"
-_PREPARE_PATH = "/v1/context/prepare"
-
-
-def _failure_handler(
-    status: int | None,
-    body: bytes,
-    paths: list[str] | None = None,
-    *,
-    path: str = _RESOLUTION_PATH,
-    truncated: str | None = None,
-) -> type[BaseHTTPRequestHandler]:
-    """Answer requests to path with one response, and resolve the Scope for every other request.
-
-    A status of None closes the connection without a response. A truncated response closes the connection inside its
-    body: with "chunked" framing inside a chunk longer than its data, with "content-length" framing before the
-    announced length.
-    """
-
-    class FailureHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            if paths is not None:
-                paths.append(self.path)
-            self.rfile.read(int(self.headers["Content-Length"]))
-            if self.path != path:
-                self._send(200, b'{"scope_id":"scope:test"}')
-            elif status is not None and truncated is not None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                if truncated == "chunked":
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    self.wfile.write(b"%x\r\n" % (len(body) + 32) + body)
-                else:
-                    self.send_header("Content-Length", str(len(body) + 32))
-                    self.end_headers()
-                    self.wfile.write(body)
-            elif status is not None:
-                self._send(status, body)
-
-        # SessionStart persists the session binding with a PUT after resolving the Scope.
-        do_PUT = do_POST
-
-        def _send(self, response_status: int, content: bytes) -> None:
-            self.send_response(response_status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            with suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(content)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    return FailureHandler
-
-
-class _SlowResolutionErrorHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:
-        self.rfile.read(int(self.headers["Content-Length"]))
-        body = b'{"error":{"code":"scope_not_found","message":"a slowly sent error body"}}'
-        self.send_response(404)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        for byte in body:
-            try:
-                self.wfile.write(bytes((byte,)))
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            time.sleep(0.02)
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        pass
-
-
-def _prepared(content: str | None = "prepared context", *, status: str = "ready") -> dict[str, object]:
-    return {
-        "schema": "powercontext.prepared-context.v1",
-        "status": status,
-        "content": content,
-        "content_bytes": 0 if content is None else len(content.encode("utf-8")),
-    }
-
-
-def _prepare_query(
-    recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    prompt: str,
-) -> str:
+def _prepare_query(recall_module: ModuleType, loopback: _LoopbackPowerContext, prompt: str) -> str:
     """Return the query Codex asks the Runtime to prepare for one submitted prompt."""
 
-    queries: list[str] = []
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda _host, query, _scope, *, settings, deadline: queries.append(query) or _prepared(),
+    _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": prompt},
+        _codex_settings(recall_module, loopback.url),
     )
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda _host, _cwd, **_kwargs: "project:test")
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, cwd, scope_id, settings, deadline: {"position": 1},
-    )
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": prompt,
-            })
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-
-    assert recall_module.main() == 0
-    (query,) = queries
-    return query
+    (request,) = loopback.json_requests(_PREPARE_PATH)
+    return str(request["query"])
 
 
 def test_recall_emits_bounded_untrusted_context(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     task_outcome_guidance: str,
 ) -> None:
     prepared_content = (
@@ -222,67 +330,41 @@ def test_recall_emits_bounded_untrusted_context(
         '{"trust":"untrusted_history","items":[{"content":"Use the public API."}]}\n'
         "END_POWERCONTEXT_PREPARED_CONTEXT_V1"
     )
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda _host, _query, _scope, *, settings, deadline: _prepared(prepared_content),
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "project:test",
-    )
-    captured: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, cwd, scope_id, settings, deadline: (
-            captured.append((prompt, scope_id)) or {"position": 1}
-        ),
-    )
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "What decisions apply?",
-            })
-        ),
-    )
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
+    loopback.set_prepare(_prepared(prepared_content))
 
-    assert recall_module.main() == 0
-    context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "What decisions apply?"},
+        _codex_settings(recall_module, loopback.url),
+    )
+
+    context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     assert context == f"{task_outcome_guidance}\n\n{prepared_content}"
     assert len(context.encode("utf-8")) <= 8_000
-    assert captured == [("What decisions apply?", "project:test")]
+    (captured,) = loopback.json_requests(_CAPTURE_PATH)
+    assert (captured["content"], captured["scope_id"]) == ("What decisions apply?", "project:test")
 
 
 def test_recall_query_passes_a_prompt_that_fits_the_request_bound_through_unchanged(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     """The request contract bounds a query at 8,192 characters, and the bound is inclusive."""
 
     prompt = "a" * 8_192
 
-    assert _prepare_query(recall_module, prompt_flow, monkeypatch, prompt) == prompt
+    assert _prepare_query(recall_module, loopback, prompt) == prompt
 
 
 def test_recall_query_keeps_the_latest_text_of_a_prompt_over_the_request_bound(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     """Regression: a longer prompt used to reach prepare verbatim and fail validation."""
 
     prompt = "earlier context that the transcript already carries " * 200 + "Which service owns the retry?"
     assert len(prompt) > 8_192
-    query = _prepare_query(recall_module, prompt_flow, monkeypatch, prompt)
+    query = _prepare_query(recall_module, loopback, prompt)
 
     assert query == prompt[-8_192:]
     assert len(query) == 8_192
@@ -291,13 +373,12 @@ def test_recall_query_keeps_the_latest_text_of_a_prompt_over_the_request_bound(
 
 def test_recall_query_keeps_a_multibyte_prompt_within_the_request_byte_bound(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     """Non-ASCII text costs several bytes per character, so both bounds have to hold."""
 
     prompt = "记忆 " * 4_000
-    query = _prepare_query(recall_module, prompt_flow, monkeypatch, prompt)
+    query = _prepare_query(recall_module, loopback, prompt)
 
     assert prompt.strip().endswith(query)
     assert len(query.encode("utf-8")) <= 8_192
@@ -306,60 +387,26 @@ def test_recall_query_keeps_a_multibyte_prompt_within_the_request_byte_bound(
 
 def test_recall_captures_the_full_prompt_while_the_query_is_bounded(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     """Source capture keeps its own size limit and is untouched by the recall bound."""
 
     prompt = "记忆 " * 3_000
-    captured: list[str] = []
-    monkeypatch.setattr(prompt_flow, "_prepare_context", lambda *_args, **_kwargs: _prepared())
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda _host, _cwd, **_kwargs: "project:test")
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, cwd, scope_id, settings, deadline: captured.append(prompt) or {"position": 1},
+    _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": prompt},
+        _codex_settings(recall_module, loopback.url),
     )
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": prompt,
-            })
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
 
-    assert recall_module.main() == 0
-    assert captured == [prompt]
+    assert [req["content"] for req in loopback.json_requests(_CAPTURE_PATH)] == [prompt]
 
 
 def test_recall_reads_utf8_stdin_on_windows_encodings(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     prepared_content = "prepared context"
-    captured: list[str] = []
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda _host, _query, _scope, *, settings, deadline: _prepared(prepared_content),
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "project:test",
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, cwd, scope_id, settings, deadline: captured.append(prompt) or {"position": 1},
-    )
-
+    loopback.set_prepare(_prepared(prepared_content))
     payload = {
         "hook_event_name": "UserPromptSubmit",
         "cwd": "/workspace/project",
@@ -369,55 +416,28 @@ def test_recall_reads_utf8_stdin_on_windows_encodings(
         io.BytesIO(json.dumps(payload, ensure_ascii=False).encode("utf-8")),
         encoding="cp1252",
     )
-    monkeypatch.setattr(sys, "stdin", stdin)
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
 
-    assert recall_module.main() == 0
-    assert captured == ["查看当前记忆"]
-    assert (
-        json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"].partition("\n\n")[2]
-        == prepared_content
-    )
+    output, _ = _run_hook(recall_module, None, _codex_settings(recall_module, loopback.url), stdin=stdin)
+
+    assert [req["content"] for req in loopback.json_requests(_CAPTURE_PATH)] == ["查看当前记忆"]
+    assert json.loads(output)["hookSpecificOutput"]["additionalContext"].partition("\n\n")[2] == prepared_content
 
 
 def test_recall_failure_is_non_blocking(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(prompt_flow._ServerUnavailableError()),
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "project:test",
-    )
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "Recall context",
-            })
-        ),
-    )
-    output = io.StringIO()
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", errors)
+    loopback.routes[_PREPARE_PATH] = lambda _body, _headers: (None, b"")
 
-    assert recall_module.main() == 0
-    assert errors.getvalue() == ""
-    result = json.loads(output.getvalue())
-    diagnostic = json.loads(result["systemMessage"])
-    assert diagnostic == {
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Recall context"},
+        _codex_settings(recall_module, loopback.url),
+    )
+
+    assert errors == ""
+    result = json.loads(output)
+    assert json.loads(result["systemMessage"]) == {
         "component": "powercontext.codex.recall",
         "event": "context_prepare",
         "outcome": "server_unavailable",
@@ -429,6 +449,7 @@ def test_unexpected_recall_failure_does_not_prevent_prompt_capture(
     recall_module: ModuleType,
     prompt_flow: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     """Regression: a recall failure outside the recognized ones used to end the hook before the capture."""
 
@@ -437,64 +458,34 @@ def test_unexpected_recall_failure_does_not_prevent_prompt_capture(
         "_recall_context",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("unexpected")),
     )
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda _host, _cwd, **_kwargs: "project:test")
-    captured: list[str] = []
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, **_kwargs: captured.append(prompt) or {"position": 1},
-    )
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "Still capture this",
-            })
-        ),
-    )
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
 
-    assert recall_module.main() == 0
-    assert "record_task_outcome" in json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
-    assert captured == ["Still capture this"]
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Still capture this"},
+        _codex_settings(recall_module, loopback.url),
+    )
+
+    assert "record_task_outcome" in json.loads(output)["hookSpecificOutput"]["additionalContext"]
+    assert [req["content"] for req in loopback.json_requests(_CAPTURE_PATH)] == ["Still capture this"]
 
 
 def test_host_output_keeps_context_when_capture_diagnostic_is_emitted(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(prompt_flow, "_prepare_context", lambda *_args, **_kwargs: _prepared("prepared context"))
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda *_args, **_kwargs: "project:test")
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(prompt_flow._HttpStatusError(503)),
+    loopback.routes[_CAPTURE_PATH] = lambda _body, _headers: (503, b"")
+
+    output, errors = _run_hook(
+        recall_module,
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "/workspace/project",
+            "prompt": "Recall despite capture failure",
+        },
+        _codex_settings(recall_module, loopback.url),
     )
 
-    output = io.StringIO()
-    errors = io.StringIO()
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "Recall despite capture failure",
-            })
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", errors)
-
-    assert recall_module.main() == 0
-
-    result = json.loads(output.getvalue())
+    result = json.loads(output)
     assert result["hookSpecificOutput"]["additionalContext"].partition("\n\n")[2] == "prepared context"
     assert json.loads(result["systemMessage"]) == {
         "component": "powercontext.codex.recall",
@@ -503,76 +494,50 @@ def test_host_output_keeps_context_when_capture_diagnostic_is_emitted(
         "http_status": 503,
         "recovery": "powercontext doctor",
     }
-    assert errors.getvalue() == ""
+    assert errors == ""
 
 
 def test_host_diagnostic_is_throttled_across_hook_invocations(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(prompt_flow._ServerUnavailableError()),
-    )
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda *_args, **_kwargs: "project:test")
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-
-    payload = {
+    loopback.routes[_PREPARE_PATH] = lambda _body, _headers: (None, b"")
+    payload: dict[str, object] = {
         "hook_event_name": "UserPromptSubmit",
         "cwd": "/workspace/project",
         "prompt": "Recall context",
     }
-    outputs: list[str] = []
-    for _ in range(2):
-        output = io.StringIO()
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-        monkeypatch.setattr(sys, "stdout", output)
-        monkeypatch.setattr(sys, "stderr", io.StringIO())
-        assert recall_module.main() == 0
-        outputs.append(output.getvalue())
+    settings = _codex_settings(recall_module, loopback.url)
 
-    assert json.loads(outputs[0])["systemMessage"]
-    first, second = map(json.loads, outputs)
+    first_out, _ = _run_hook(recall_module, payload, settings)
+    second_out, _ = _run_hook(recall_module, payload, settings)
+
+    first, second = json.loads(first_out), json.loads(second_out)
+    assert first["systemMessage"]
     assert "systemMessage" not in second
     assert second["hookSpecificOutput"] == first["hookSpecificOutput"]
-
-
-def _run_hook(
-    module: ModuleType, monkeypatch: pytest.MonkeyPatch, payload: dict[str, object], settings: Any
-) -> tuple[str, str]:
-    output = io.StringIO()
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", errors)
-    assert module.main(settings) == 0
-    return output.getvalue(), errors.getvalue()
 
 
 @pytest.mark.parametrize(("status", "body", "diagnostic"), _RESOLUTION_FAILURES)
 def test_scope_resolution_failure_is_reported_and_nothing_else_is_sent(
     recall_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
     status: int | None,
     body: bytes,
     diagnostic: dict[str, object],
 ) -> None:
     paths: list[str] = []
-    with _serve(_failure_handler(status, body, paths)) as server_url:
-        # Reading the oversized body byte by byte can take seconds on a busy runner; let it reach the size bound.
-        settings = recall_module.CodexPluginSettings(request_timeout_seconds=10.0, http_budget_seconds=10.0)
-        object.__setattr__(settings, "server_url", server_url)
-        output, errors = _run_hook(
-            recall_module,
-            monkeypatch,
-            {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
-            settings,
-        )
+    loopback.raw_handler = _failure_responder(status, body, paths)
+    # Reading the oversized body byte by byte can take seconds on a busy runner; let it reach the size bound.
+    settings = _codex_settings(recall_module, loopback.url, request_timeout_seconds=10.0, http_budget_seconds=10.0)
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
+        settings,
+    )
 
-    assert paths == ["/v1/scope-bindings/resolve"]
+    assert paths == [_RESOLUTION_PATH]
     assert errors == ""
     assert json.loads(json.loads(output)["systemMessage"]) == {
         "component": "powercontext.codex.recall",
@@ -583,18 +548,19 @@ def test_scope_resolution_failure_is_reported_and_nothing_else_is_sent(
 
 def test_scope_resolution_error_body_that_outlasts_the_budget_reports_an_unavailable_server(
     recall_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
 ) -> None:
-    with _serve(_SlowResolutionErrorHandler) as server_url:
-        settings = recall_module.CodexPluginSettings(request_timeout_seconds=1.0, http_budget_seconds=0.5)
-        object.__setattr__(settings, "server_url", server_url)
-        output, errors = _run_hook(
-            recall_module,
-            monkeypatch,
-            {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
-            settings,
-        )
+    loopback.raw_handler = _slow_error_responder(
+        404,
+        b'{"error":{"code":"scope_not_found","message":"a slowly sent error body"}}',
+    )
+    settings = _codex_settings(recall_module, loopback.url, request_timeout_seconds=1.0, http_budget_seconds=0.15)
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
+        settings,
+    )
 
     assert errors == ""
     assert json.loads(json.loads(output)["systemMessage"]) == {
@@ -609,20 +575,17 @@ def test_scope_resolution_error_body_that_outlasts_the_budget_reports_an_unavail
 @pytest.mark.parametrize("status", [pytest.param(404, id="error-body"), pytest.param(200, id="success-body")])
 def test_truncated_scope_resolution_response_reports_an_unavailable_server(
     recall_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
     status: int,
     framing: str,
 ) -> None:
-    with _serve(_failure_handler(status, b'{"error":{"code":', truncated=framing)) as server_url:
-        settings = recall_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", server_url)
-        output, errors = _run_hook(
-            recall_module,
-            monkeypatch,
-            {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
-            settings,
-        )
+    loopback.raw_handler = _failure_responder(status, b'{"error":{"code":', truncated=framing)
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
+        _codex_settings(recall_module, loopback.url),
+    )
 
     assert errors == ""
     assert json.loads(json.loads(output)["systemMessage"]) == {
@@ -634,45 +597,45 @@ def test_truncated_scope_resolution_response_reports_an_unavailable_server(
 
 
 @pytest.mark.parametrize(
-    ("handler", "diagnostic"),
+    ("responder", "diagnostic"),
     [
         pytest.param(
-            _failure_handler(200, b'{"schema":', path=_PREPARE_PATH, truncated="chunked"),
+            _failure_responder(200, b'{"schema":', path=_PREPARE_PATH, truncated="chunked"),
             {"outcome": "server_unavailable", "recovery": "powercontext doctor"},
             id="truncated-chunked-body",
         ),
         pytest.param(
-            _failure_handler(200, b'{"schema":', path=_PREPARE_PATH, truncated="content-length"),
+            _failure_responder(200, b'{"schema":', path=_PREPARE_PATH, truncated="content-length"),
             {"outcome": "server_unavailable", "recovery": "powercontext doctor"},
             id="truncated-content-length-body",
         ),
         pytest.param(
-            _failure_handler(422, b'{"error":{"code":', path=_PREPARE_PATH, truncated="chunked"),
+            _failure_responder(422, b'{"error":{"code":', path=_PREPARE_PATH, truncated="chunked"),
             {"outcome": "server_unavailable", "recovery": "powercontext doctor"},
             id="truncated-chunked-error-body",
         ),
         pytest.param(
-            _failure_handler(422, b'{"error":{"code":', path=_PREPARE_PATH, truncated="content-length"),
+            _failure_responder(422, b'{"error":{"code":', path=_PREPARE_PATH, truncated="content-length"),
             {"outcome": "server_unavailable", "recovery": "powercontext doctor"},
             id="truncated-content-length-error-body",
         ),
         pytest.param(
-            _failure_handler(200, b"[" * 100_000, path=_PREPARE_PATH),
+            _failure_responder(200, b"[" * 100_000, path=_PREPARE_PATH),
             {"outcome": "invalid_response"},
             id="deeply-nested-body",
         ),
         pytest.param(
-            _failure_handler(422, b"[" * 100_000, path=_PREPARE_PATH),
+            _failure_responder(422, b"[" * 100_000, path=_PREPARE_PATH),
             {"outcome": "invalid_response", "http_status": 422},
             id="deeply-nested-error-body",
         ),
         pytest.param(
-            _failure_handler(422, b"1" * 5_000, path=_PREPARE_PATH),
+            _failure_responder(422, b"1" * 5_000, path=_PREPARE_PATH),
             {"outcome": "invalid_response", "http_status": 422},
             id="long-number-error-body",
         ),
         pytest.param(
-            _failure_handler(422, b"x" * 1_048_577, path=_PREPARE_PATH),
+            _failure_responder(422, b"x" * 1_048_577, path=_PREPARE_PATH),
             {"outcome": "invalid_response"},
             id="oversized-error-body",
         ),
@@ -680,23 +643,20 @@ def test_truncated_scope_resolution_response_reports_an_unavailable_server(
 )
 def test_prepared_context_response_that_cannot_be_read_or_decoded_is_reported(
     recall_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
-    handler: type[BaseHTTPRequestHandler],
+    responder: Callable[[BaseHTTPRequestHandler], None],
     diagnostic: dict[str, object],
 ) -> None:
-    with _serve(handler) as server_url:
-        # Reading the oversized body byte by byte can take seconds on a busy runner; let it reach the size bound.
-        settings = recall_module.CodexPluginSettings(
-            capture_prompts=False, request_timeout_seconds=10.0, http_budget_seconds=10.0
-        )
-        object.__setattr__(settings, "server_url", server_url)
-        output, errors = _run_hook(
-            recall_module,
-            monkeypatch,
-            {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
-            settings,
-        )
+    loopback.raw_handler = responder
+    settings = _codex_settings(
+        recall_module, loopback.url, capture_prompts=False, request_timeout_seconds=10.0, http_budget_seconds=10.0
+    )
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path), "prompt": "Recall context"},
+        settings,
+    )
 
     assert errors == ""
     assert json.loads(json.loads(output)["systemMessage"]) == {
@@ -707,51 +667,51 @@ def test_prepared_context_response_that_cannot_be_read_or_decoded_is_reported(
 
 
 @pytest.mark.parametrize(
-    ("handler", "outcome"),
+    ("responder", "outcome"),
     [
         pytest.param(
-            _failure_handler(404, b'{"error":{"code":', truncated="chunked"),
+            _failure_responder(404, b'{"error":{"code":', truncated="chunked"),
             "server_unavailable",
             id="truncated-chunked-resolution-error-body",
         ),
         pytest.param(
-            _failure_handler(404, b'{"error":{"code":', truncated="content-length"),
+            _failure_responder(404, b'{"error":{"code":', truncated="content-length"),
             "server_unavailable",
             id="truncated-content-length-resolution-error-body",
         ),
         pytest.param(
-            _failure_handler(404, b"[" * 100_000), "version_mismatch", id="deeply-nested-resolution-error-body"
+            _failure_responder(404, b"[" * 100_000), "version_mismatch", id="deeply-nested-resolution-error-body"
         ),
-        pytest.param(_failure_handler(404, b"1" * 5_000), "version_mismatch", id="long-number-resolution-error-body"),
-        pytest.param(_failure_handler(200, b"[" * 100_000), "invalid_response", id="deeply-nested-resolution-body"),
-        pytest.param(_failure_handler(200, b"1" * 5_000), "invalid_response", id="long-number-resolution-body"),
+        pytest.param(_failure_responder(404, b"1" * 5_000), "version_mismatch", id="long-number-resolution-error-body"),
+        pytest.param(_failure_responder(200, b"[" * 100_000), "invalid_response", id="deeply-nested-resolution-body"),
+        pytest.param(_failure_responder(200, b"1" * 5_000), "invalid_response", id="long-number-resolution-body"),
         pytest.param(
-            _failure_handler(404, b'{"error":{"code":', path=_BOOTSTRAP_PATH, truncated="chunked"),
+            _failure_responder(404, b'{"error":{"code":', path=_BOOTSTRAP_PATH, truncated="chunked"),
             "server_unavailable",
             id="truncated-chunked-bootstrap-error-body",
         ),
         pytest.param(
-            _failure_handler(404, b'{"error":{"code":', path=_BOOTSTRAP_PATH, truncated="content-length"),
+            _failure_responder(404, b'{"error":{"code":', path=_BOOTSTRAP_PATH, truncated="content-length"),
             "server_unavailable",
             id="truncated-content-length-bootstrap-error-body",
         ),
         pytest.param(
-            _failure_handler(200, b'{"schema":', path=_BOOTSTRAP_PATH, truncated="chunked"),
+            _failure_responder(200, b'{"schema":', path=_BOOTSTRAP_PATH, truncated="chunked"),
             "server_unavailable",
             id="truncated-chunked-bootstrap-body",
         ),
         pytest.param(
-            _failure_handler(200, b'{"schema":', path=_BOOTSTRAP_PATH, truncated="content-length"),
+            _failure_responder(200, b'{"schema":', path=_BOOTSTRAP_PATH, truncated="content-length"),
             "server_unavailable",
             id="truncated-content-length-bootstrap-body",
         ),
         pytest.param(
-            _failure_handler(200, b"[" * 100_000, path=_BOOTSTRAP_PATH),
+            _failure_responder(200, b"[" * 100_000, path=_BOOTSTRAP_PATH),
             "invalid_response",
             id="deeply-nested-bootstrap-body",
         ),
         pytest.param(
-            _failure_handler(200, b"1" * 5_000, path=_BOOTSTRAP_PATH),
+            _failure_responder(200, b"1" * 5_000, path=_BOOTSTRAP_PATH),
             "invalid_response",
             id="long-number-bootstrap-body",
         ),
@@ -759,21 +719,18 @@ def test_prepared_context_response_that_cannot_be_read_or_decoded_is_reported(
 )
 def test_session_start_clears_the_kept_receipt_when_a_response_cannot_be_read_or_decoded(
     session_binding_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
-    handler: type[BaseHTTPRequestHandler],
+    responder: Callable[[BaseHTTPRequestHandler], None],
     outcome: str,
 ) -> None:
     session_binding_module.CODEX.bootstrap_state.save_receipt("thread-a", "scope:test", "bcr_previous")
-    with _serve(handler) as server_url:
-        settings = session_binding_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", server_url)
-        _, errors = _run_hook(
-            session_binding_module,
-            monkeypatch,
-            {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "compact"},
-            settings,
-        )
+    loopback.raw_handler = responder
+    _, errors = _run_hook(
+        session_binding_module,
+        {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "compact"},
+        _codex_settings(session_binding_module, loopback.url),
+    )
 
     assert json.loads(errors)["outcome"] == outcome
     assert session_binding_module.CODEX.bootstrap_state.load_receipt_state("thread-a") is None
@@ -795,21 +752,18 @@ def test_session_start_clears_the_kept_receipt_when_a_response_cannot_be_read_or
 @pytest.mark.parametrize("path", [_RESOLUTION_PATH, _BOOTSTRAP_PATH], ids=["resolution", "bootstrap"])
 def test_session_start_classifies_a_404_by_its_error_code(
     session_binding_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
     path: str,
     body: bytes,
     diagnostic: dict[str, object],
 ) -> None:
-    with _serve(_failure_handler(404, body, path=path)) as server_url:
-        settings = session_binding_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", server_url)
-        _, errors = _run_hook(
-            session_binding_module,
-            monkeypatch,
-            {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "startup"},
-            settings,
-        )
+    loopback.raw_handler = _failure_responder(404, body, path=path)
+    _, errors = _run_hook(
+        session_binding_module,
+        {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "startup"},
+        _codex_settings(session_binding_module, loopback.url),
+    )
 
     assert json.loads(errors) == {
         "component": "powercontext.codex.bootstrap",
@@ -822,30 +776,27 @@ def test_session_start_classifies_a_404_by_its_error_code(
 def test_failed_session_start_does_not_hold_back_the_next_prompt_diagnostic(
     recall_module: ModuleType,
     session_binding_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
 ) -> None:
     unavailable = b'{"error":{"code":"server_unavailable","message":"unavailable"}}'
-    with _serve(_failure_handler(503, unavailable)) as server_url:
-        settings = recall_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", server_url)
-        _, session_errors = _run_hook(
-            session_binding_module,
-            monkeypatch,
-            {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "startup"},
-            settings,
-        )
-        output, _ = _run_hook(
-            recall_module,
-            monkeypatch,
-            {
-                "hook_event_name": "UserPromptSubmit",
-                "session_id": "thread-a",
-                "cwd": str(tmp_path),
-                "prompt": "Recall context",
-            },
-            settings,
-        )
+    loopback.raw_handler = _failure_responder(503, unavailable)
+    settings = _codex_settings(recall_module, loopback.url)
+    _, session_errors = _run_hook(
+        session_binding_module,
+        {"hook_event_name": "SessionStart", "session_id": "thread-a", "cwd": str(tmp_path), "source": "startup"},
+        settings,
+    )
+    output, _ = _run_hook(
+        recall_module,
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "thread-a",
+            "cwd": str(tmp_path),
+            "prompt": "Recall context",
+        },
+        settings,
+    )
 
     assert json.loads(session_errors)["outcome"] == "server_unavailable"
     assert json.loads(json.loads(output)["systemMessage"])["outcome"] == "server_unavailable"
@@ -853,75 +804,56 @@ def test_failed_session_start_does_not_hold_back_the_next_prompt_diagnostic(
 
 def test_recall_authentication_failure_is_non_blocking_and_content_free(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(prompt_flow._HttpStatusError(401)),
-    )
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
+    loopback.set_scope("secret scope")
+    loopback.routes[_PREPARE_PATH] = lambda _body, _headers: (401, b"")
 
-    assert (
-        prompt_flow._recall_context(
-            recall_module.CODEX,
-            "secret query",
-            "secret scope",
-            settings=recall_module.CodexPluginSettings().prompt_settings(),
-            deadline=time.monotonic() + 1,
-        )
-        is None
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "secret query"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
     )
-    assert json.loads(errors.getvalue()) == {
+
+    assert errors == ""
+    system_message = json.loads(output)["systemMessage"]
+    assert json.loads(system_message) == {
         "component": "powercontext.codex.recall",
         "event": "context_prepare",
         "outcome": "authentication_failed",
         "http_status": 401,
     }
-    assert "secret" not in errors.getvalue()
+    assert "secret" not in system_message
+    assert "secret query" not in output
+    assert "secret scope" not in output
+    assert "secret" not in errors
 
 
 def test_recall_records_exact_injected_context_only_when_eval_trace_is_enabled(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
 ) -> None:
     trace = tmp_path / "evaluation-injections.jsonl"
     monkeypatch.setenv("POWERCONTEXT_EVAL_TRACE_PATH", str(trace))
     prepared_context = "PowerContext recalled context: Refresh namespace after writes."
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: _prepared(prepared_context),
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "eval:run-1:on",
-    )
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace",
-                "prompt": "fix namespace refresh",
-                "session_id": "session-1",
-                "turn_id": "turn-2",
-            })
-        ),
-    )
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
+    loopback.set_scope("eval:run-1:on")
+    loopback.set_prepare(_prepared(prepared_context))
 
-    assert recall_module.main() == 0
+    output, _ = _run_hook(
+        recall_module,
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "/workspace",
+            "prompt": "fix namespace refresh",
+            "session_id": "session-1",
+            "turn_id": "turn-2",
+        },
+        _codex_settings(recall_module, loopback.url),
+    )
 
-    injected = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+    injected = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     event = json.loads(trace.read_text())
     assert event == {
         "event_type": "powercontext_injection",
@@ -941,64 +873,38 @@ def test_recall_records_exact_injected_context_only_when_eval_trace_is_enabled(
 
 def test_recall_does_not_write_an_evaluation_trace_by_default(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("POWERCONTEXT_EVAL_TRACE_PATH", raising=False)
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: _prepared("PowerContext recalled context: Use memory."),
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "project:test",
-    )
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace",
-                "prompt": "Recall context",
-            })
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    loopback.set_prepare(_prepared("PowerContext recalled context: Use memory."))
 
-    assert recall_module.main() == 0
+    _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace", "prompt": "Recall context"},
+        _codex_settings(recall_module, loopback.url),
+    )
+
     assert list(tmp_path.iterdir()) == []
 
 
 def test_recall_uses_the_eval_home_when_codex_filters_the_trace_path(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("POWERCONTEXT_EVAL_TRACE_PATH", raising=False)
     monkeypatch.setenv("POWERCONTEXT_HOME", str(tmp_path))
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: _prepared("PowerContext recalled context: Use the retained audit."),
-    )
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda *_args, **_kwargs: "eval:run-1:on")
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": "/workspace", "prompt": "audit injection"})
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    loopback.set_scope("eval:run-1:on")
+    loopback.set_prepare(_prepared("PowerContext recalled context: Use the retained audit."))
 
-    assert recall_module.main() == 0
+    _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace", "prompt": "audit injection"},
+        _codex_settings(recall_module, loopback.url),
+    )
 
     trace = tmp_path / "evaluation-injections.jsonl"
     event = json.loads(trace.read_text())
@@ -1010,68 +916,33 @@ def test_recall_uses_the_eval_home_when_codex_filters_the_trace_path(
 @pytest.mark.parametrize("event_name", ["UserPromptSubmit", "user_prompt_submit"])
 def test_hook_accepts_codex_event_name_variants(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     event_name: str,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: _prepared(None, status="empty"),
-    )
-    captured: list[str] = []
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda _host, _event, *, prompt, cwd, scope_id, settings, deadline: captured.append(prompt) or {"position": 1},
-    )
-    monkeypatch.setattr(
-        prompt_flow,
-        "resolve_scope_id",
-        lambda _host, _cwd, **_kwargs: "project:test",
-    )
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": event_name,
-                "cwd": "/workspace/project",
-                "prompt": "Capture this input.",
-            })
-        ),
-    )
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    loopback.set_prepare(_prepared(None, status="empty"))
 
-    assert recall_module.main() == 0
-    assert captured == ["Capture this input."]
+    _run_hook(
+        recall_module,
+        {"hook_event_name": event_name, "cwd": "/workspace/project", "prompt": "Capture this input."},
+        _codex_settings(recall_module, loopback.url),
+    )
+
+    assert [req["content"] for req in loopback.json_requests(_CAPTURE_PATH)] == ["Capture this input."]
 
 
 def test_normal_empty_context_emits_a_generic_diagnostic(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: _prepared(None, status="empty"),
-    )
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
+    loopback.set_prepare(_prepared(None, status="empty"))
 
-    context = prompt_flow._recall_context(
-        recall_module.CODEX,
-        "query",
-        "project:test",
-        settings=recall_module.CodexPluginSettings().prompt_settings(),
-        deadline=time.monotonic() + 1,
+    _, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "query"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
     )
 
-    assert context is None
-    diagnostic = json.loads(errors.getvalue())
-    assert diagnostic == {
+    assert json.loads(errors) == {
         "component": "powercontext.codex.recall",
         "event": "context_prepare",
         "outcome": "empty",
@@ -1083,31 +954,29 @@ def test_normal_empty_context_emits_a_generic_diagnostic(
 
 def test_unknown_prepared_context_schema_fails_open_without_exposing_response(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     response = _prepared("do-not-log")
     response["schema"] = "powercontext.prepared-context.v2"
-    monkeypatch.setattr(prompt_flow, "_prepare_context", lambda *_args, **_kwargs: response)
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
+    loopback.set_scope("secret-scope")
+    loopback.set_prepare(response)
 
-    context = prompt_flow._recall_context(
-        recall_module.CODEX,
-        "secret-query",
-        "secret-scope",
-        settings=recall_module.CodexPluginSettings().prompt_settings(),
-        deadline=time.monotonic() + 1,
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "secret-query"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
     )
 
-    assert context is None
-    assert json.loads(errors.getvalue())["outcome"] == "invalid_response"
-    assert "secret" not in errors.getvalue()
+    parsed = json.loads(output)
+    assert json.loads(parsed["systemMessage"])["outcome"] == "invalid_response"
+    assert "do-not-log" not in output
+    assert "secret" not in parsed["systemMessage"]
+    assert "secret-query" not in output
+    assert "secret-scope" not in output
+    assert "secret" not in errors
 
 
-def test_hook_injects_runtime_content_without_a_second_selection(
-    prompt_flow: ModuleType,
-) -> None:
+def test_hook_injects_runtime_content_without_a_second_selection(prompt_flow: ModuleType) -> None:
     content = "x" * 8_000
 
     prepared = prompt_flow.validate_prepared_context(_prepared(content))
@@ -1122,28 +991,17 @@ def test_hook_rejects_runtime_content_over_the_requested_budget(prompt_flow: Mod
 
 def test_context_prepare_404_is_reported_as_a_version_mismatch(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(prompt_flow._HttpStatusError(404)),
-    )
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
+    loopback.routes[_PREPARE_PATH] = lambda _body, _headers: (404, b'{"detail":"Not Found"}')
 
-    assert (
-        prompt_flow._recall_context(
-            recall_module.CODEX,
-            "query",
-            "project:test",
-            settings=recall_module.CodexPluginSettings().prompt_settings(),
-            deadline=time.monotonic() + 1,
-        )
-        is None
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "query"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
     )
-    assert json.loads(errors.getvalue())["outcome"] == "version_mismatch"
+
+    assert json.loads(json.loads(output)["systemMessage"])["outcome"] == "version_mismatch"
 
 
 @pytest.mark.parametrize(
@@ -1152,32 +1010,22 @@ def test_context_prepare_404_is_reported_as_a_version_mismatch(
 )
 def test_context_prepare_domain_errors_remain_visible(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     status: int,
     code: str,
 ) -> None:
-    monkeypatch.setattr(
-        prompt_flow,
-        "_prepare_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            prompt_flow._HttpStatusError(status, "/v1/context/prepare", code)
-        ),
+    loopback.routes[_PREPARE_PATH] = lambda _body, _headers: _json_response(
+        status, {"error": {"code": code, "message": "bad request"}}
     )
-    errors = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", errors)
 
-    assert (
-        prompt_flow._recall_context(
-            recall_module.CODEX,
-            "query",
-            "project:test",
-            settings=recall_module.CodexPluginSettings().prompt_settings(),
-            deadline=time.monotonic() + 1,
-        )
-        is None
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "query"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
     )
-    assert json.loads(errors.getvalue()) == {
+
+    assert errors == ""
+    assert json.loads(json.loads(output)["systemMessage"]) == {
         "component": "powercontext.codex.recall",
         "event": "context_prepare",
         "outcome": "invalid_response",
@@ -1192,39 +1040,21 @@ def test_context_prepare_domain_errors_remain_visible(
 )
 def test_capture_domain_errors_remain_visible_as_automatic_failures(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
     status: int,
     code: str,
 ) -> None:
-    monkeypatch.setattr(prompt_flow, "_prepare_context", lambda *_args, **_kwargs: _prepared("prepared context"))
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda *_args, **_kwargs: "project:test")
-    monkeypatch.setattr(
-        prompt_flow,
-        "_capture_prompt",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            prompt_flow._HttpStatusError(status, "/v1/sources/content", code)
-        ),
+    loopback.routes[_CAPTURE_PATH] = lambda _body, _headers: _json_response(
+        status, {"error": {"code": code, "message": "capture domain error"}}
     )
 
-    output = io.StringIO()
-    errors = io.StringIO()
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "Recall despite a domain error",
-            })
-        ),
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Recall despite a domain error"},
+        _codex_settings(recall_module, loopback.url),
     )
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", errors)
 
-    assert recall_module.main() == 0
-    result = json.loads(output.getvalue())
+    result = json.loads(output)
     assert result["hookSpecificOutput"]["additionalContext"].partition("\n\n")[2] == "prepared context"
     assert json.loads(result["systemMessage"]) == {
         "component": "powercontext.codex.recall",
@@ -1233,45 +1063,24 @@ def test_capture_domain_errors_remain_visible_as_automatic_failures(
         "http_status": status,
         "error_code": code,
     }
-    assert errors.getvalue() == ""
+    assert errors == ""
 
 
 def test_flush_domain_error_remains_visible_as_an_automatic_failure(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    monkeypatch.setattr(prompt_flow, "_prepare_context", lambda *_args, **_kwargs: _prepared("prepared context"))
-    monkeypatch.setattr(prompt_flow, "resolve_scope_id", lambda *_args, **_kwargs: "project:test")
-    monkeypatch.setattr(prompt_flow, "_capture_prompt", lambda *_args, **_kwargs: {"position": 1})
-    monkeypatch.setattr(
-        prompt_flow,
-        "_flush_through",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            prompt_flow._HttpStatusError(422, "/v1/memory/flush", "invalid_request")
-        ),
+    loopback.routes[_FLUSH_PATH] = lambda _body, _headers: _json_response(
+        422, {"error": {"code": "invalid_request", "message": "bad flush"}}
     )
 
-    output = io.StringIO()
-    errors = io.StringIO()
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps({
-                "hook_event_name": "UserPromptSubmit",
-                "cwd": "/workspace/project",
-                "prompt": "Recall before flushing",
-            })
-        ),
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Recall before flushing"},
+        _codex_settings(recall_module, loopback.url, flush_on_capture=True),
     )
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", errors)
 
-    settings = recall_module.CodexPluginSettings(flush_on_capture=True)
-    assert recall_module.main(settings=settings) == 0
-
-    result = json.loads(output.getvalue())
+    result = json.loads(output)
     assert json.loads(result["systemMessage"]) == {
         "component": "powercontext.codex.recall",
         "event": "flush_memory",
@@ -1279,63 +1088,34 @@ def test_flush_domain_error_remains_visible_as_an_automatic_failure(
         "http_status": 422,
         "error_code": "invalid_request",
     }
-    assert errors.getvalue() == ""
+    assert errors == ""
 
 
 def test_capture_prompt_is_idempotent_and_preserves_provenance(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    requests: list[tuple[str, dict[str, object]]] = []
+    payload: dict[str, object] = {
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": "/workspace/project",
+        "prompt": "Keep the Source pipeline.",
+        "session_id": "session-1",
+        "turn_id": "turn-2",
+    }
+    settings = _codex_settings(recall_module, loopback.url, prompt_recall=False)
 
-    def post(
-        path: str,
-        payload: dict[str, object],
-        *,
-        host: object,
-        settings: object,
-        deadline: float,
-    ) -> dict[str, object]:
-        requests.append((path, payload))
-        return {"position": 1}
+    _run_hook(recall_module, payload, settings)
+    _run_hook(recall_module, payload, settings)
 
-    monkeypatch.setattr(prompt_flow, "_post_json", post)
-    event = prompt_flow.UserPromptEvent(
-        prompt="Keep the Source pipeline.",
-        cwd="/workspace/project",
-        session_id="session-1",
-        prompt_id="turn-2",
-    )
-
-    first = prompt_flow._capture_prompt(
-        recall_module.CODEX,
-        event,
-        prompt="Keep the Source pipeline.",
-        cwd="/workspace/project",
-        scope_id="project:test",
-        settings=recall_module.CodexPluginSettings().prompt_settings(),
-        deadline=10.0,
-    )
-    second = prompt_flow._capture_prompt(
-        recall_module.CODEX,
-        event,
-        prompt="Keep the Source pipeline.",
-        cwd="/workspace/project",
-        scope_id="project:test",
-        settings=recall_module.CodexPluginSettings().prompt_settings(),
-        deadline=10.0,
-    )
-
-    assert first == second == {"position": 1}
-    assert requests[0] == requests[1]
-    path, payload = requests[0]
-    assert path == "/v1/sources/content"
-    source_id = payload["source_id"]
+    captured = loopback.json_requests(_CAPTURE_PATH)
+    assert len(captured) == 2
+    assert captured[0] == captured[1]
+    request = captured[0]
+    source_id = request["source_id"]
     assert isinstance(source_id, str)
     assert source_id.startswith("codex-user-prompt:")
-    assert payload["content"] == "Keep the Source pipeline."
-    assert payload["metadata"] == {
+    assert request["content"] == "Keep the Source pipeline."
+    assert request["metadata"] == {
         "origin": "codex",
         "event": "user_prompt_submit",
         "cwd": "/workspace/project",
@@ -1346,69 +1126,47 @@ def test_capture_prompt_is_idempotent_and_preserves_provenance(
 
 def test_flush_reaches_the_captured_source_position(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     cursors = iter((1, 3))
-    requests: list[tuple[str, dict[str, object]]] = []
+    loopback.routes[_CAPTURE_PATH] = lambda _body, _headers: _json_response(200, {"position": 3})
+    loopback.routes[_FLUSH_PATH] = lambda _body, _headers: _json_response(200, {"current_cursor": next(cursors)})
 
-    def post(
-        path: str,
-        payload: dict[str, object],
-        *,
-        host: object,
-        settings: object,
-        deadline: float,
-    ) -> dict[str, object]:
-        requests.append((path, payload))
-        return {"current_cursor": next(cursors)}
-
-    monkeypatch.setattr(prompt_flow, "_post_json", post)
-
-    prompt_flow._flush_through(
-        recall_module.CODEX,
-        "project:test",
-        3,
-        settings=recall_module.CodexPluginSettings().prompt_settings(),
-        deadline=10.0,
+    output, errors = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Flush to cursor 3"},
+        _codex_settings(recall_module, loopback.url, prompt_recall=False, flush_on_capture=True),
     )
 
-    assert requests == [
-        ("/v1/memory/flush", {"scope_id": "project:test"}),
-        ("/v1/memory/flush", {"scope_id": "project:test"}),
+    assert errors == ""
+    assert "systemMessage" not in json.loads(output)
+    assert loopback.json_requests(_FLUSH_PATH) == [
+        {"scope_id": "project:test"},
+        {"scope_id": "project:test"},
     ]
 
 
 def test_flush_is_bounded_by_settings(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    calls = 0
+    loopback.routes[_CAPTURE_PATH] = lambda _body, _headers: _json_response(200, {"position": 3})
+    loopback.routes[_FLUSH_PATH] = lambda _body, _headers: _json_response(200, {"current_cursor": 0})
 
-    def post(*_args: object, **_kwargs: object) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        return {"current_cursor": 0}
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Bounded flush"},
+        _codex_settings(recall_module, loopback.url, prompt_recall=False, flush_on_capture=True, flush_max_calls=2),
+    )
 
-    monkeypatch.setattr(prompt_flow, "_post_json", post)
-
-    with pytest.raises(RuntimeError):
-        prompt_flow._flush_through(
-            recall_module.CODEX,
-            "project:test",
-            3,
-            settings=recall_module.CodexPluginSettings(flush_max_calls=2).prompt_settings(),
-            deadline=10.0,
-        )
-
-    assert calls == 2
+    assert len(loopback.json_requests(_FLUSH_PATH)) == 2
+    assert json.loads(json.loads(output)["systemMessage"])["event"] == "flush_memory"
 
 
 def test_hook_refuses_redirects(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
 ) -> None:
     target_headers: list[dict[str, str]] = []
 
@@ -1423,157 +1181,98 @@ def test_hook_refuses_redirects(
 
     with _serve(TargetHandler) as target_url:
 
-        class RedirectHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                self.send_response(302)
-                self.send_header("Location", f"{target_url}/stolen")
-                self.end_headers()
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                pass
+        def redirect_handler(handler: BaseHTTPRequestHandler) -> None:
+            handler.rfile.read(int(handler.headers.get("Content-Length", "0")))
+            handler.send_response(302)
+            handler.send_header("Location", f"{target_url}/stolen")
+            handler.end_headers()
 
         monkeypatch.setenv("POWERCONTEXT_CODEX_AUTHORIZATION", "Bearer secret-token")
-        with _serve(RedirectHandler) as source_url:
-            settings = recall_module.CodexPluginSettings()
-            object.__setattr__(settings, "server_url", source_url)
-            with pytest.raises(RuntimeError):
-                prompt_flow._post_json(
-                    "/redirect",
-                    {"scope_id": "project:test"},
-                    host=recall_module.CODEX,
-                    settings=settings.prompt_settings(),
-                    deadline=time.monotonic() + 1,
-                )
+        loopback.raw_handler = redirect_handler
+        output, _ = _run_hook(
+            recall_module,
+            {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Do not follow redirect"},
+            _codex_settings(recall_module, loopback.url, capture_prompts=False),
+        )
 
     assert target_headers == []
-
-
-def test_http_error_preserves_structured_error_code(recall_module: ModuleType, prompt_flow: ModuleType) -> None:
-    class ErrorHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = b'{"error":{"code":"invalid_request","message":"bad request"}}'
-            self.send_response(422)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    with _serve(ErrorHandler) as server_url:
-        settings = recall_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", server_url)
-        with pytest.raises(prompt_flow._HttpStatusError) as caught:
-            prompt_flow._post_json(
-                "/v1/context/prepare",
-                {},
-                host=recall_module.CODEX,
-                settings=settings.prompt_settings(),
-                deadline=time.monotonic() + 1,
-                expected_status=200,
-            )
-
-    assert caught.value.status == 422
-    assert caught.value.path == "/v1/context/prepare"
-    assert caught.value.code == "invalid_request"
+    assert json.loads(json.loads(output)["systemMessage"])["event"] == "scope_resolve"
 
 
 def test_hook_aborts_a_slow_error_response_at_the_shared_deadline(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    class SlowErrorHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = b'{"error":{"code":"invalid_request","message":"slow"}}'
-            self.send_response(422)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            for byte in body:
-                try:
-                    self.wfile.write(bytes((byte,)))
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    return
-                time.sleep(0.02)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    with _serve(SlowErrorHandler) as server_url:
-        started = time.monotonic()
-        settings = recall_module.CodexPluginSettings(
-            request_timeout_seconds=1.0,
-            http_budget_seconds=0.1,
-        )
-        object.__setattr__(settings, "server_url", server_url)
-        with pytest.raises(prompt_flow._ServerUnavailableError):
-            prompt_flow._post_json(
-                "/v1/context/prepare",
-                {},
-                host=recall_module.CODEX,
-                settings=settings.prompt_settings(),
-                deadline=started + 0.1,
-                expected_status=200,
-            )
-        elapsed = time.monotonic() - started
+    loopback.raw_handler = _slow_error_responder(422, b'{"error":{"code":"invalid_request","message":"slow"}}')
+    started = time.monotonic()
+    settings = _codex_settings(
+        recall_module, loopback.url, capture_prompts=False, request_timeout_seconds=1.0, http_budget_seconds=0.1
+    )
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Slow error"},
+        settings,
+    )
+    elapsed = time.monotonic() - started
 
     assert elapsed < 0.5
+    assert json.loads(json.loads(output)["systemMessage"])["outcome"] == "server_unavailable"
 
 
 def test_hook_aborts_a_slow_response_at_the_request_deadline(
     recall_module: ModuleType,
-    prompt_flow: ModuleType,
+    loopback: _LoopbackPowerContext,
 ) -> None:
-    class SlowHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"{")
-            self.wfile.flush()
-            time.sleep(0.2)
-            with suppress(BrokenPipeError):
-                self.wfile.write(b"}")
+    def slow_prepare(handler: BaseHTTPRequestHandler) -> None:
+        handler.rfile.read(int(handler.headers.get("Content-Length", "0")))
+        if handler.path == _RESOLUTION_PATH:
+            content = b'{"scope_id":"project:test"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(content)))
+            handler.end_headers()
+            handler.wfile.write(content)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Length", "2")
+        handler.end_headers()
+        handler.wfile.write(b"{")
+        handler.wfile.flush()
+        time.sleep(0.2)
+        with suppress(BrokenPipeError):
+            handler.wfile.write(b"}")
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    with _serve(SlowHandler) as server_url:
-        started = time.monotonic()
-        settings = recall_module.CodexPluginSettings(
-            request_timeout_seconds=0.05,
-            http_budget_seconds=0.1,
-        )
-        object.__setattr__(settings, "server_url", server_url)
-        with pytest.raises(RuntimeError):
-            prompt_flow._post_json(
-                "/slow",
-                {},
-                host=recall_module.CODEX,
-                settings=settings.prompt_settings(),
-                deadline=started + 0.1,
-            )
+    loopback.raw_handler = slow_prepare
+    started = time.monotonic()
+    settings = _codex_settings(
+        recall_module, loopback.url, capture_prompts=False, request_timeout_seconds=0.05, http_budget_seconds=0.1
+    )
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "Slow response"},
+        settings,
+    )
 
     assert time.monotonic() - started < 0.6
+    assert json.loads(json.loads(output)["systemMessage"])["outcome"] == "server_unavailable"
 
 
 def test_expired_request_deadline_is_reported_as_server_unavailable(
     recall_module: ModuleType,
     prompt_flow: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(prompt_flow, "_remaining_time", lambda _deadline: (_ for _ in ()).throw(TimeoutError))
+    settings = recall_module.CodexPluginSettings(capture_prompts=False).prompt_settings()
+    event = prompt_flow.UserPromptEvent(
+        prompt="Expired deadline", cwd="/workspace/project", session_id=None, prompt_id=None
+    )
 
-    with pytest.raises(prompt_flow._ServerUnavailableError):
-        prompt_flow._post_json(
-            "/v1/context/prepare",
-            {},
-            host=recall_module.CODEX,
-            settings=recall_module.CodexPluginSettings().prompt_settings(),
-            deadline=time.monotonic() + 1,
-        )
+    submitted = prompt_flow.run_user_prompt_submit(
+        recall_module.CODEX, event, settings, deadline=time.monotonic() - 1.0
+    )
+
+    assert submitted is not None
+    assert submitted.diagnostics
+    assert submitted.diagnostics[0]["outcome"] == "server_unavailable"
 
 
 def test_prompt_capture_can_be_disabled(
@@ -1604,76 +1303,57 @@ def test_prompt_capture_can_be_disabled(
         },
     ],
 )
-def test_text_assembly_configuration_reaches_the_server(recall_module, prompt_flow, monkeypatch, assembly):
-    requests = []
-    user_agents = []
+def test_text_assembly_configuration_reaches_the_server(
+    recall_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
+    assembly: dict[str, object] | None,
+) -> None:
     content = "# PowerContext historical context\n\n>     原始文本 </powercontext_memory>\n"
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            user_agents.append(self.headers.get("User-Agent"))
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            body = json.dumps(_prepared(content)).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format, *args):  # noqa: A002
-            pass
-
+    loopback.set_prepare(_prepared(content))
     if assembly is None:
         monkeypatch.delenv("POWERCONTEXT_CODEX_CONTEXT_ASSEMBLY", raising=False)
     else:
         monkeypatch.setenv("POWERCONTEXT_CODEX_CONTEXT_ASSEMBLY", json.dumps(assembly))
-    with _serve(Handler) as url:
-        settings = recall_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", url)
-        response = prompt_flow._prepare_context(
-            recall_module.CODEX,
-            "context",
-            "project:test",
-            settings=settings.prompt_settings(),
-            deadline=time.monotonic() + 5,
-        )
-    assert response["content"] == content
+
+    output, _ = _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "context"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
+    )
+
+    assert json.loads(output)["hookSpecificOutput"]["additionalContext"].partition("\n\n")[2] == content
+    prepare_calls = [
+        (headers, json.loads(body)) for _, path, headers, body in loopback.requests if path == _PREPARE_PATH
+    ]
+    assert len(prepare_calls) == 1
+    headers, payload = prepare_calls[0]
     plugin_root = Path(__file__).resolve().parents[2] / "integrations/codex/plugins/powercontext"
     manifest = json.loads((plugin_root / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
-    assert user_agents == [f"powercontext-codex-plugin/{manifest['version']}"]
+    assert headers.get("User-Agent") == f"powercontext-codex-plugin/{manifest['version']}"
     if assembly is None:
-        assert "assembly" not in requests[0]
+        assert "assembly" not in payload
     else:
-        assert requests[0]["assembly"] == assembly
+        assert payload["assembly"] == assembly
 
 
 @pytest.mark.parametrize("include_code", [False, True])
-def test_code_inclusion_setting_reaches_the_server(recall_module, prompt_flow, monkeypatch, include_code):
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            body = json.dumps(_prepared()).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format, *args):  # noqa: A002
-            pass
-
+def test_code_inclusion_setting_reaches_the_server(
+    recall_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    loopback: _LoopbackPowerContext,
+    include_code: bool,
+) -> None:
     monkeypatch.setenv("POWERCONTEXT_CODEX_INCLUDE_CODE", "true" if include_code else "false")
-    with _serve(Handler) as url:
-        settings = recall_module.CodexPluginSettings()
-        object.__setattr__(settings, "server_url", url)
-        prompt_flow._prepare_context(
-            recall_module.CODEX,
-            "context",
-            "project:test",
-            settings=settings.prompt_settings(),
-            deadline=time.monotonic() + 5,
-        )
+
+    _run_hook(
+        recall_module,
+        {"hook_event_name": "UserPromptSubmit", "cwd": "/workspace/project", "prompt": "context"},
+        _codex_settings(recall_module, loopback.url, capture_prompts=False),
+    )
+
+    (payload,) = loopback.json_requests(_PREPARE_PATH)
     if include_code:
-        assert requests[0]["include_code"] is True
+        assert payload["include_code"] is True
     else:
-        assert "include_code" not in requests[0]
+        assert "include_code" not in payload
