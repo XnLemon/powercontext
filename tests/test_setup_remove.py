@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
@@ -52,6 +54,72 @@ def _saved_hosts(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))["hosts"]
 
 
+_JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+
+
+def _parse_jsonc(text: str) -> Any:
+    """Parse JSONC test fixtures without reaching into private CLI helpers."""
+    stripped = _JSONC_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
+    return json.loads(_TRAILING_COMMA_RE.sub(r"\1", stripped))
+
+
+def _stub_opencode_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: Path) -> None:
+    monkeypatch.setattr(git_source, "clone_github_source", lambda _source, _ref, target: write_opencode_plugin(target))
+    _patch_opencode_runtime(tmp_path, monkeypatch, tmp_path / "unused", config)
+
+
+def _stub_claude_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[..., CompletedProcess[str]],
+    *,
+    available: bool = True,
+) -> None:
+    from powercontext.cli import system
+
+    monkeypatch.setattr(system, "which", (lambda name: f"/usr/bin/{name}") if available else (lambda _name: None))
+    monkeypatch.setattr(system, "_run_claude", handler)
+
+
+def _stub_pi_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[..., str],
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> None:
+    import powercontext.cli.pi as pi_cli
+
+    monkeypatch.setattr(pi_cli, "which", which_fn or (lambda _name: "/usr/bin/pi"))
+    monkeypatch.setattr(pi_cli, "_run_pi", handler)
+
+
+def _stub_zcode(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> None:
+    from powercontext.cli import zcode
+
+    monkeypatch.setattr(zcode, "zcode_config_file", lambda: config_path)
+    monkeypatch.setattr(zcode, "zcode_executable", lambda: "zcode")
+
+
+def _stub_dsh_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[..., str],
+    *,
+    executable: Callable[[], str | None] | str = "/usr/bin/dsh",
+    resolve_desktop: bool = True,
+) -> None:
+    from powercontext.cli import dsh, dsh_runtime
+
+    monkeypatch.setattr(dsh, "_run_dsh", handler)
+    exec_fn = executable if callable(executable) else (lambda: executable)
+    monkeypatch.setattr(dsh, "dsh_executable", exec_fn)
+    if resolve_desktop:
+        monkeypatch.setattr(
+            dsh_runtime,
+            "resolve_dsh_target",
+            lambda profile, _command: dsh_runtime.DshTarget(profile, "/usr/bin/dsh" if profile == "desktop" else None),
+        )
+
+
 @pytest.fixture
 def client_config(tmp_path: Path, monkeypatch) -> Path:
     path = tmp_path / "clients.json"
@@ -76,7 +144,6 @@ def client_config(tmp_path: Path, monkeypatch) -> Path:
 
 def _dsh_profiles(monkeypatch, home: Path, links: dict[str, dict[str, Path]], *, saved: str = "web") -> None:
     """Write DSH profiles that link packages to ``links`` and fake the DSH CLI that unregisters them."""
-    from powercontext.cli import dsh, dsh_runtime
     from powercontext.client.transport_policy import client_config_file
 
     monkeypatch.setenv("DSH_HOME", str(home))
@@ -101,21 +168,14 @@ def _dsh_profiles(monkeypatch, home: Path, links: dict[str, dict[str, Path]], *,
                 raise AssertionError(arguments)
         return ""
 
-    monkeypatch.setattr(dsh, "_run_dsh", fake_dsh)
-    monkeypatch.setattr(dsh, "dsh_executable", lambda: "/usr/bin/dsh")
-    monkeypatch.setattr(
-        dsh_runtime,
-        "resolve_dsh_target",
-        lambda profile, _command: dsh_runtime.DshTarget(profile, "/usr/bin/dsh" if profile == "desktop" else None),
-    )
+    _stub_dsh_cli(monkeypatch, fake_dsh)
 
 
 def _install_opencode_from_github(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     """Set OpenCode up from a GitHub source, which leaves a managed checkout behind its TUI entry."""
     config = tmp_path / "config"
     config.mkdir()
-    monkeypatch.setattr(git_source, "clone_github_source", lambda _source, _ref, target: write_opencode_plugin(target))
-    _patch_opencode_runtime(tmp_path, monkeypatch, tmp_path / "unused", config)
+    _stub_opencode_source(tmp_path, monkeypatch, config)
     result = install_plugin("opencode", source="oceanbase/powercontext", ref="master")
     checkout = git_source.linked_checkout(Path(result["plugin_path"]))
     assert checkout is not None
@@ -229,12 +289,10 @@ def test_workbuddy_remove_keeps_same_named_hook_files_without_powercontext_setup
 def test_pi_remove_unregisters_the_owned_package(
     tmp_path: Path, monkeypatch, client_config: Path, server_checks
 ) -> None:
-    import powercontext.cli.pi as pi_cli
     from powercontext.cli.authorization import credential_path
 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi"))
     monkeypatch.setenv("POWERCONTEXT_PI_AUTHORIZATION", "test-token")
-    monkeypatch.setattr(pi_cli, "which", lambda _name: "/usr/bin/pi")
     unrelated = tmp_path / "other-package"
     registered = {str(unrelated): unrelated}
 
@@ -247,7 +305,7 @@ def test_pi_remove_unregisters_the_owned_package(
             registered.pop(values[0])  # Pi rejects removing an unknown source.
         return ""
 
-    monkeypatch.setattr(pi_cli, "_run_pi", fake_pi)
+    _stub_pi_cli(monkeypatch, fake_pi)
     package = _write_pi_package(tmp_path / "checkout")
     setup = CliRunner().invoke(create_cli([setup_app]), ["setup", "pi", "--source", str(package)])
     assert setup.exit_code == 0, setup.output
@@ -270,13 +328,10 @@ def test_pi_remove_finds_a_registration_whose_package_directory_is_gone(
 ) -> None:
     import os
 
-    import powercontext.cli.pi as pi_cli
-
     agent = tmp_path / "pi" / "agent"
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent))
     monkeypatch.setenv("POWERCONTEXT_PI_AUTHORIZATION", "test-token")
     on_path = {"pi": True}
-    monkeypatch.setattr(pi_cli, "which", lambda _name: "/usr/bin/pi" if on_path["pi"] else None)
     sources: list[str] = []
 
     def fake_pi(command: str, *values: str) -> str:
@@ -297,7 +352,7 @@ def test_pi_remove_finds_a_registration_whose_package_directory_is_gone(
             sources.remove(matches[0])
         return ""
 
-    monkeypatch.setattr(pi_cli, "_run_pi", fake_pi)
+    _stub_pi_cli(monkeypatch, fake_pi, which_fn=lambda _name: "/usr/bin/pi" if on_path["pi"] else None)
     package = _write_pi_package(tmp_path / "checkout")
     setup = CliRunner().invoke(create_cli([setup_app]), ["setup", "pi", "--source", str(package)])
     assert setup.exit_code == 0, setup.output
@@ -404,8 +459,7 @@ def test_zcode_remove_keeps_other_plugin_directories(
     from powercontext.cli import zcode
 
     config_path = tmp_path / "home" / ".zcode" / "cli" / "config.json"
-    monkeypatch.setattr(zcode, "zcode_config_file", lambda: config_path)
-    monkeypatch.setattr(zcode, "zcode_executable", lambda: "zcode")
+    _stub_zcode(monkeypatch, config_path)
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps({"model": "glm", "plugins": {"dirs": ["/other/plugin"]}}), encoding="utf-8")
     checkout = tmp_path / "checkout"
@@ -429,11 +483,9 @@ def test_zcode_remove_keeps_other_plugin_directories(
 def test_zcode_remove_drops_the_plugins_table_that_setup_created(
     initial: dict[str, Any] | None, tmp_path: Path, monkeypatch, client_config: Path, server_checks
 ) -> None:
-    from powercontext.cli import zcode
 
     config_path = tmp_path / "home" / ".zcode" / "cli" / "config.json"
-    monkeypatch.setattr(zcode, "zcode_config_file", lambda: config_path)
-    monkeypatch.setattr(zcode, "zcode_executable", lambda: "zcode")
+    _stub_zcode(monkeypatch, config_path)
     config_path.parent.mkdir(parents=True)
     if initial is not None:
         config_path.write_text(json.dumps(initial), encoding="utf-8")
@@ -494,14 +546,11 @@ def test_opencode_remove_drops_the_plugin_array_that_it_empties(
     monkeypatch,
     client_config: Path,
 ) -> None:
-    import powercontext.cli.opencode as opencode_cli
-
     config = tmp_path / "config"
     config.mkdir()
     if initial is not None:
         (config / "tui.jsonc").write_text(initial, encoding="utf-8")
-    monkeypatch.setattr(git_source, "clone_github_source", lambda _source, _ref, target: write_opencode_plugin(target))
-    _patch_opencode_runtime(tmp_path, monkeypatch, tmp_path / "unused", config)
+    _stub_opencode_source(tmp_path, monkeypatch, config)
     install_plugin("opencode", source="oceanbase/powercontext", ref="master")
     tui = next(path for path in (config / "tui.json", config / "tui.jsonc") if path.is_file())
 
@@ -510,22 +559,19 @@ def test_opencode_remove_drops_the_plugin_array_that_it_empties(
     assert code == 0
     assert payload["hosts"]["opencode"]["removal"] == "removed"
     text = tui.read_text(encoding="utf-8")
-    assert json.loads(opencode_cli._strip_jsonc(text)) == expected
+    assert _parse_jsonc(text) == expected
     assert all(comment in text for comment in comments)
 
 
 def test_opencode_remove_refuses_an_edit_that_would_lose_comments(
     tmp_path: Path, monkeypatch, client_config: Path
 ) -> None:
-    import powercontext.cli.opencode as opencode_cli
-
     config = tmp_path / "config"
     config.mkdir()
-    monkeypatch.setattr(git_source, "clone_github_source", lambda _source, _ref, target: write_opencode_plugin(target))
-    _patch_opencode_runtime(tmp_path, monkeypatch, tmp_path / "unused", config)
+    _stub_opencode_source(tmp_path, monkeypatch, config)
     install_plugin("opencode", source="oceanbase/powercontext", ref="master")
     tui = next(path for path in (config / "tui.json", config / "tui.jsonc") if path.is_file())
-    entries = json.loads(opencode_cli._strip_jsonc(tui.read_text(encoding="utf-8")))["plugin"]
+    entries = _parse_jsonc(tui.read_text(encoding="utf-8"))["plugin"]
     # An escaped key name is valid JSONC that the in-place edits don't recognize.
     text = f'// keep this comment\n{{"\\u0070lugin": {json.dumps(entries)}}}\n'
     tui.write_text(text, encoding="utf-8")
@@ -543,16 +589,13 @@ def test_opencode_remove_refuses_an_edit_that_would_lose_comments(
 def test_opencode_remove_keeps_user_tui_entries_and_deletes_its_checkout(
     tmp_path: Path, monkeypatch, client_config: Path
 ) -> None:
-    import powercontext.cli.opencode as opencode_cli
-
     config = tmp_path / "config"
     (config / "plugins").mkdir(parents=True)
     (config / "plugins" / "mine.js").write_text("export default {}\n", encoding="utf-8")
     (config / "tui.jsonc").write_text(
         '// keep this comment\n{\n  "plugin": ["@mem9/opencode"], // trailing comment\n}\n', encoding="utf-8"
     )
-    monkeypatch.setattr(git_source, "clone_github_source", lambda _source, _ref, target: write_opencode_plugin(target))
-    _patch_opencode_runtime(tmp_path, monkeypatch, tmp_path / "unused", config)
+    _stub_opencode_source(tmp_path, monkeypatch, config)
     result = install_plugin("opencode", source="oceanbase/powercontext", ref="master")
     checkout = git_source.linked_checkout(Path(result["plugin_path"]))
     assert checkout is not None
@@ -566,7 +609,7 @@ def test_opencode_remove_keeps_user_tui_entries_and_deletes_its_checkout(
     text = (config / "tui.jsonc").read_text(encoding="utf-8")
     assert "// keep this comment" in text
     assert "// trailing comment" in text
-    assert json.loads(opencode_cli._strip_jsonc(text))["plugin"] == ["@mem9/opencode"]
+    assert _parse_jsonc(text)["plugin"] == ["@mem9/opencode"]
     assert sorted(path.name for path in (config / "plugins").iterdir()) == ["mine.js"]
     assert not (config / "skills" / "powercontext-project-context").exists()
     assert not checkout.exists()
@@ -632,15 +675,13 @@ def test_claude_code_remove_keeps_user_settings(
     user_statusline: bool,
     uninstall_drops_options: bool,
 ) -> None:
-    from powercontext.cli import system
     from powercontext.cli.authorization import credential_path
 
     claude_home = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
     monkeypatch.setenv("POWERCONTEXT_CLAUDE_AUTHORIZATION", "test-token")
     fake = _FakeClaude(tmp_path / "powercontext" / "plugins" / "claude-code")
-    monkeypatch.setattr(system, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(system, "_run_claude", fake)
+    claude_handler: Callable[..., CompletedProcess[str]] = fake
     if uninstall_drops_options:  # As Claude Code does, leaving the mapping that setup created empty.
 
         def uninstall(*arguments: str) -> CompletedProcess[str]:
@@ -650,7 +691,8 @@ def test_claude_code_remove_keeps_user_settings(
                 (claude_home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
             return fake(*arguments)
 
-        monkeypatch.setattr(system, "_run_claude", uninstall)
+        claude_handler = uninstall
+    _stub_claude_cli(monkeypatch, claude_handler)
     claude_home.mkdir()
     statusline = {"type": "command", "command": "my-status"}
     initial = {"permissions": {"allow": ["Bash(ls)"]}} | ({"statusLine": statusline} if user_statusline else {})
@@ -735,7 +777,6 @@ def _register_dsh(profile: Path, *packages: str) -> None:
 def test_dsh_remove_keeps_shared_state_while_another_profile_uses_it(
     tmp_path: Path, monkeypatch, client_config: Path
 ) -> None:
-    from powercontext.cli import dsh, dsh_runtime
     from powercontext.cli.authorization import credential_path, write_stored_authorization
 
     home = tmp_path / ".dsh"
@@ -768,14 +809,8 @@ def test_dsh_remove_keeps_shared_state_while_another_profile_uses_it(
                 raise AssertionError(arguments)
         return ""
 
-    monkeypatch.setattr(dsh, "_run_dsh", fake_dsh)
-    monkeypatch.setattr(dsh, "dsh_executable", lambda: "/usr/bin/dsh")
     # Desktop removal needs the Desktop-installed command, which this machine does not have.
-    monkeypatch.setattr(
-        dsh_runtime,
-        "resolve_dsh_target",
-        lambda profile, _command: dsh_runtime.DshTarget(profile, "/usr/bin/dsh" if profile == "desktop" else None),
-    )
+    _stub_dsh_cli(monkeypatch, fake_dsh)
 
     result = CliRunner().invoke(create_cli([setup_app]), ["setup", "dsh", "--remove"])
 
@@ -954,18 +989,15 @@ def test_remove_keeps_the_credential_while_the_client_settings_are_invalid(
 def test_claude_code_remove_without_its_cli_keeps_plugin_options(
     tmp_path: Path, monkeypatch, client_config: Path, server_checks
 ) -> None:
-    from powercontext.cli import system
 
     claude_home = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
     monkeypatch.setenv("POWERCONTEXT_CLAUDE_AUTHORIZATION", "test-token")
-    monkeypatch.setattr(system, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(system, "_run_claude", _FakeClaude(tmp_path / "powercontext" / "plugins" / "claude-code"))
+    _stub_claude_cli(monkeypatch, _FakeClaude(tmp_path / "powercontext" / "plugins" / "claude-code"))
     setup = CliRunner().invoke(create_cli([setup_app]), ["setup", "claude-code", "--source", str(REPOSITORY)])
     assert setup.exit_code == 0, setup.output
     options = json.loads((claude_home / "settings.json").read_text(encoding="utf-8"))["pluginConfigs"]
-    monkeypatch.setattr(system, "which", lambda _name: None)
-    monkeypatch.setattr(system, "_run_claude", _unavailable)
+    _stub_claude_cli(monkeypatch, _unavailable, available=False)
 
     code, payload = _remove("claude-code")
 
@@ -1098,7 +1130,6 @@ def test_dsh_remove_keeps_a_checkout_that_opencodes_tui_entry_links_into(
 def test_opencode_remove_keeps_a_checkout_that_a_remaining_tui_entry_links_into(
     saved: bool, tmp_path: Path, monkeypatch, client_config: Path
 ) -> None:
-    import powercontext.cli.opencode as opencode_cli
 
     config, checkout = _install_opencode_from_github(tmp_path, monkeypatch)
     other = checkout / "other-tui.js"
@@ -1117,7 +1148,7 @@ def test_opencode_remove_keeps_a_checkout_that_a_remaining_tui_entry_links_into(
     assert code == 0
     row = result["hosts"]["opencode"]
     assert row["removal"] == "removed"
-    assert json.loads(opencode_cli._strip_jsonc(tui.read_text(encoding="utf-8")))["plugin"] == [other.as_uri()]
+    assert _parse_jsonc(tui.read_text(encoding="utf-8"))["plugin"] == [other.as_uri()]
     assert other.is_file()
     assert str(checkout) not in row["result"]["removed"]
     assert row["result"]["notes"] == [
@@ -1353,8 +1384,7 @@ def test_dsh_remove_without_its_command_forgets_the_connection(
                 raise AssertionError(arguments)
         return ""
 
-    monkeypatch.setattr(dsh, "_run_dsh", fake_dsh)
-    monkeypatch.setattr(dsh, "dsh_executable", missing)
+    _stub_dsh_cli(monkeypatch, fake_dsh, executable=missing, resolve_desktop=False)
 
     result = CliRunner().invoke(create_cli([setup_app]), ["setup", "dsh", "--remove"])
 
