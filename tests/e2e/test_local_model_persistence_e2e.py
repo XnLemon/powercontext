@@ -25,7 +25,6 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
@@ -637,10 +636,11 @@ def test_real_server_model_persistence_generation_embedding_and_migration_gate(
             emb_adapter._terminate_process()
 
     try:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(fn) for fn in (run_workspace_a, run_workspace_b, run_workspace_c)]
-            for future in futures:
-                future.result()
+        # Ops preflight/revalidate mutates process-global os.environ via
+        # server_settings_context, so the workspaces must run sequentially.
+        run_workspace_a()
+        run_workspace_b()
+        run_workspace_c()
     finally:
         provider_server.shutdown()
         provider_server.server_close()
