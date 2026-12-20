@@ -1,0 +1,238 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Fork CI Benchmark (RFC 3355)
+
+on:
+  push:
+    branches:
+      - 'exp/3344-ci-bench-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Bench ${{ matrix.label }} (py${{ matrix.python-version }})
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: unit
+            python-version: "3.12"
+            suite: unit
+          - label: e2e-shard-0
+            python-version: "3.12"
+            suite: e2e
+            shard-index: 0
+            shard-count: 2
+          - label: e2e-shard-1
+            python-version: "3.12"
+            suite: e2e
+            shard-index: 1
+            shard-count: 2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out target revision (HEAD~1 without benchmark workflow file)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Switch working tree to unmodified target commit
+        run: |
+          git checkout --force HEAD~1
+          git rev-parse HEAD
+          git status --short
+          lscpu | grep -E "Model name|CPU\(s\):|Vendor ID|MHz" || true
+
+      - name: Set up Python environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          shared-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up project tools
+        uses: ./.github/actions/setup-mise
+
+      - name: Cache DSH configuration dependencies
+        if: matrix.suite == 'unit'
+        uses: ./.github/actions/cache-pnpm
+        with:
+          working-directory: integrations/dsh/plugins/powercontext/tests/config-runtime
+          cache-dependency-glob: integrations/dsh/plugins/powercontext/tests/config-runtime/pnpm-lock.yaml
+
+      - name: Install and resolve native DSH configuration test APIs
+        if: matrix.suite == 'unit'
+        run: |
+          pnpm --dir integrations/dsh/plugins/powercontext/tests/config-runtime install --frozen-lockfile
+          boot="$(node --input-type=module -e "import { createRequire } from 'node:module'; import { resolve } from 'node:path'; const require = createRequire(resolve('integrations/dsh/plugins/powercontext/tests/config-runtime/package.json')); process.stdout.write(require.resolve('@deepseek-ai/dsh-app-boot'))")"
+          test -n "$boot" && test -f "$boot" || { echo "DSH configuration runtime unresolved"; exit 1; }
+          echo "DSH_TEST_CONFIG_BOOT=$boot" >> "$GITHUB_ENV"
+
+      - name: Install Python 3.9 for Claude Code plugin test
+        if: matrix.suite == 'unit'
+        run: uv python install 3.9
+
+      - name: Install pinned Rust toolchain (1.95.0)
+        uses: ./.github/actions/setup-rust-toolchain
+        with:
+          toolchain: '1.95.0-x86_64-unknown-linux-gnu'
+
+      - name: Cache Gateway dependencies and compilation
+        if: matrix.suite == 'e2e'
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          workspaces: gateway -> target
+          shared-key: gateway
+          cache-bin: false
+          cache-on-failure: true
+
+      - name: Pre-build pc-gateway binary (outside pytest timing)
+        if: matrix.suite == 'e2e'
+        run: |
+          t0=$(date +%s)
+          cargo build --locked --manifest-path gateway/Cargo.toml -p pc-gateway-app
+          t1=$(date +%s)
+          echo "GATEWAY_BUILD_WALL_S=$((t1 - t0))"
+
+      - name: Run unit tests
+        if: matrix.suite == 'unit'
+        env:
+          PYTEST_ADDOPTS: --require-dsh-config-runtime --require-claude-code-python-floor
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-xml"
+          t0=$(date +%s)
+          set +e
+          PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+            make unit-test PYTEST_ARGS="-p pytest_ci_diagnostics -o faulthandler_timeout=600 --junitxml=$RUNNER_TEMP/bench-xml/unit.xml"
+          rc=$?
+          set -e
+          t1=$(date +%s)
+          echo "BENCH_WALL_UNIT_S=$((t1 - t0))" | tee -a "$RUNNER_TEMP/bench-xml/walls.txt"
+          exit $rc
+
+      - name: Run serial end-to-end tests
+        if: matrix.suite == 'e2e' && matrix.shard-index == 0
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-xml"
+          t0=$(date +%s)
+          set +e
+          PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+            make e2e-test-serial PYTEST_ARGS="-p pytest_ci_diagnostics -o faulthandler_timeout=600 --junitxml=$RUNNER_TEMP/bench-xml/serial.xml"
+          rc=$?
+          set -e
+          t1=$(date +%s)
+          echo "BENCH_WALL_SERIAL_S=$((t1 - t0))" | tee -a "$RUNNER_TEMP/bench-xml/walls.txt"
+          exit $rc
+
+      - name: Run parallel end-to-end tests
+        if: matrix.suite == 'e2e'
+        env:
+          PYTEST_ADDOPTS: --ci-shard-index=${{ matrix.shard-index }} --ci-shard-count=${{ matrix.shard-count }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-xml"
+          t0=$(date +%s)
+          set +e
+          PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+            make e2e-test-parallel PYTEST_ARGS="-p pytest_ci_diagnostics -o faulthandler_timeout=600 --junitxml=$RUNNER_TEMP/bench-xml/e2e.xml"
+          rc=$?
+          set -e
+          t1=$(date +%s)
+          echo "BENCH_WALL_E2E_S=$((t1 - t0))" | tee -a "$RUNNER_TEMP/bench-xml/walls.txt"
+          exit $rc
+
+      - name: Print JUnit timing summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess, xml.etree.ElementTree as ET
+          root_dir = pathlib.Path(r"${{ runner.temp }}") / "bench-xml"
+          walls = {}
+          wf = root_dir / "walls.txt"
+          if wf.exists():
+              for line in wf.read_text().splitlines():
+                  if "=" in line:
+                      k, v = line.split("=", 1)
+                      walls[k] = int(v)
+          cpu_model = ""
+          try:
+              out = subprocess.check_output(["lscpu"], text=True)
+              for line in out.splitlines():
+                  if line.startswith("Model name:"):
+                      cpu_model = line.split(":", 1)[1].strip()
+                      break
+          except Exception:
+              pass
+          tracked = {
+              "tests.test_automatic_prompt_privacy",
+              "tests.test_dashboard",
+              "tests.test_dashboard_profile_handoff",
+              "tests.test_dashboard_artifact_processing",
+              "tests.test_dashboard_profile_prompts",
+              "tests.test_ci_pipeline",
+              "tests.test_ci_cache",
+              "tests.test_api_contract",
+              "tests.test_service_maintenance",
+              "tests.native.test_install_sources",
+              "tests.e2e.test_gateway_http1_lifecycle",
+              "tests.e2e.test_worker_logging",
+              "tests.e2e.test_zcode_service_chain",
+              "tests.e2e.test_local_model_persistence_e2e",
+              "tests.e2e.test_dashboard_source_consumption",
+          }
+          summary = {
+              "branch": "${{ github.ref_name }}",
+              "label": "${{ matrix.label }}",
+              "cpu_model": cpu_model,
+              "walls_s": walls,
+              "suites": {},
+          }
+          for xml_path in sorted(root_dir.glob("*.xml")):
+              root = ET.parse(xml_path).getroot()
+              cpu = 0.0
+              cases = skipped = failures = 0
+              per_cls = {}
+              slow_tc = []
+              for tc in root.iter("testcase"):
+                  cases += 1
+                  t = float(tc.attrib.get("time", "0") or 0.0)
+                  cpu += t
+                  cls = tc.attrib.get("classname", "unknown")
+                  per_cls[cls] = per_cls.get(cls, 0.0) + t
+                  slow_tc.append((t, f"{cls}::{tc.attrib.get('name', '')}"))
+                  if tc.find("skipped") is not None:
+                      skipped += 1
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      failures += 1
+              slow_tc.sort(reverse=True)
+              summary["suites"][xml_path.stem] = {
+                  "cases": cases,
+                  "skipped": skipped,
+                  "failures": failures,
+                  "cpu_s": round(cpu, 2),
+                  "tracked_modules_cpu_s": {k: round(per_cls[k], 2) for k in sorted(tracked) if k in per_cls},
+                  "top_modules_cpu_s": {k: round(v, 2) for k, v in sorted(per_cls.items(), key=lambda kv: -kv[1])[:20]},
+                  "top_cases_s": [[round(t, 2), name] for t, name in slow_tc[:10]],
+              }
+          print("BENCH_SUMMARY_JSON=" + json.dumps(summary, sort_keys=True))
+          PY
