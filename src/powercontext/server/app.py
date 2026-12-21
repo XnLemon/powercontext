@@ -8244,3 +8244,5 @@ def _map_handoff_error(error: Exception) -> tuple[int, str, str, dict[str, Any] 
             {"reason": error.code},
         )
     return None
+
+# fork-test: Plan A PR 1 scope routing probe
