@@ -1,0 +1,219 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Fork PR 1 Live Verification
+
+on:
+  pull_request:
+    branches: [exp/pr1-test-base]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  preflight-and-select:
+    name: PR 1 Preflight & Scope Selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+      test-matrix: ${{ steps.select.outputs.test-matrix }}
+      required-jobs: ${{ steps.select.outputs.required-jobs }}
+    steps:
+      - name: Check out full PR history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select checks using real PR event SHAs
+        id: select
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_BASELINE_WORKFLOW: master.yml
+          CI_FULL_VALIDATION: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci_changes.py
+          echo "=== REQUIRED JOBS ==="
+          grep "^required-jobs=" "$GITHUB_OUTPUT"
+          echo "=== TEST MATRIX ==="
+          grep "^test-matrix=" "$GITHUB_OUTPUT"
+
+      - name: Set up Python environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          shared-cache: true
+          python-version: "3.12"
+
+      - name: Run CI policy checks and contract tests on clean PR 1 tree
+        run: |
+          # Remove this temporary fork-only workflow file before running repo-wide ownership & runner checks
+          git rm -f .github/workflows/fork-pr1-verify.yml
+          make ci-paths-check
+          make ci-runners-check
+          uv run python scripts/check_workflow_actions.py .github/workflows .github/actions .github/ci-examples
+          uv run pytest tests/test_ci_changes.py tests/test_ci_nightly_report.py tests/test_ci_runners.py tests/test_ci_pipeline.py -q
+
+  # Mirror key Main downstream gates so the PR Checks UI shows exact run vs skipped routing
+  sim-tests:
+    name: "[SIM] tests (${{ matrix.python-version }}, ${{ matrix.suite }}${{ matrix.suite == 'e2e' && format(', shard {0}', matrix.shard-index) || '' }})"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').tests }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.preflight-and-select.outputs.test-matrix) }}
+    steps:
+      - run: |
+          echo "Selected Python test job (${{ matrix.python-version }} / ${{ matrix.suite }} / shard=${{ matrix.shard-index || 0 }})"
+
+  sim-isolated-installations:
+    name: "[SIM] isolated-installations"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').isolated_installations }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected isolated-installations"
+
+  sim-script-installation:
+    name: "[SIM] script-installation (3 OS)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').script_installation }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected script-installation"
+
+  sim-windows-portability:
+    name: "[SIM] windows-unit-portability"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').windows_portability }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected windows-unit-portability"
+
+  sim-harness:
+    name: "[SIM] harness-validation (SQLite)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').harness }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected harness-validation"
+
+  sim-pi:
+    name: "[SIM] pi-package (Linux-light)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').pi }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected pi-package"
+
+  sim-claude-code:
+    name: "[SIM] claude-code-host (Linux-light)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').claude_code }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected claude-code-host"
+
+  sim-codex:
+    name: "[SIM] codex-host (Linux-light)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').codex }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected codex-host"
+
+  sim-dsh:
+    name: "[SIM] dsh-package (Linux-light)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').dsh }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected dsh-package"
+
+  sim-observability:
+    name: "[SIM] worker-observability (Linux-light)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').observability }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected worker-observability"
+
+  sim-zcode:
+    name: "[SIM] zcode-acceptance (Windows+Linux)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').zcode }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected zcode-acceptance"
+
+  sim-kimi:
+    name: "[SIM] kimi-acceptance (Windows+Linux)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').kimi }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected kimi-acceptance"
+
+  sim-desktop:
+    name: "[SIM] desktop-validation (3 OS)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').desktop }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected desktop-validation"
+
+  sim-managed-resources:
+    name: "[SIM] managed-resource-candidates (4 OS)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').managed_resources }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected managed-resource-candidates"
+
+  sim-native-service:
+    name: "[SIM] native-service (3 OS)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').native }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected native-service"
+
+  sim-upgrade:
+    name: "[SIM] upgrade-acceptance (SQLite)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').upgrade }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected upgrade-acceptance"
+
+  sim-website:
+    name: "[SIM] check-website & docs-tests"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}').website }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected website"
+
+  sim-pc-mate:
+    name: "[SIM] pc-mate-validation (Rust)"
+    needs: [preflight-and-select]
+    if: ${{ !cancelled() && needs.preflight-and-select.result == 'success' && fromJSON(needs.preflight-and-select.outputs.suites || '{}')['pc-mate'] }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Selected pc-mate-validation"
