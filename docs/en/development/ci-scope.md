@@ -338,3 +338,5 @@ actionlint -shellcheck= -pyflakes=
 ```
 
 Local checks use real Git histories, simulated Actions metadata and executable terminal-gate scripts. They validate selection, budgets and outcome contracts, not the GitHub scheduler, native operating systems or real-database acceptance. Measure throughput improvement after deployment.
+
+<!-- fork-test: Plan A PR 1 docs union probe -->
